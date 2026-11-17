@@ -18,6 +18,24 @@ String frame(const String& json_payload);
 // id:  request ID for matching responses
 String buildCmd(const char* met, const char* par = "null", int id = 0);
 
+// Access only under the BLE parser mutex. A response is usable once, within
+// its request's window; ID-less firmware deliberately has no unsafe fallback.
+class ResponseMatcher {
+public:
+    void begin(int id, uint32_t now, uint32_t timeoutMs);
+    void startTimeout(uint32_t now, uint32_t timeoutMs) {
+        _since = now;
+        _timeoutMs = timeoutMs;
+    }
+    void cancel() { _active = false; }
+    bool accept(const String& json, uint32_t now);
+private:
+    int _id = -1;
+    uint32_t _since = 0;
+    uint32_t _timeoutMs = 0;
+    bool _active = false;
+};
+
 // Parse a raw response (may arrive in chunks)
 // Accumulates data, returns true when a complete JSON object is ready
 class ResponseParser {

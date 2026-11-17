@@ -8,11 +8,21 @@
 #include "wb_stop_guard.h"  // never send a stop to a non-charging session
 #include <ArduinoJson.h>
 #include <esp_coexist.h>
+#include <esp_timer.h>
 #include <utility>  // std::move
 #include <time.h>   // time()/gmtime_r — charge-reminder engine (#127)
+#include <climits>
 
 WallboxBLE wallboxBLE;
 WallboxBLE* WallboxBLE::_instance = nullptr;
+
+uint64_t WallboxBLE::_chargeNowMs() {
+    return static_cast<uint64_t>(esp_timer_get_time()) / 1000;
+}
+
+bool WallboxBLE::_chargeTransportConnected() const {
+    return isConnected() && _client && _client->isConnected();
+}
 
 static const char* DEF_SVC = "2456e1b9-26e2-8f83-e744-f34f01e9d701";
 static const char* DEF_CHR = "2456e1b9-26e2-8f83-e744-f34f01e9d703";
@@ -89,6 +99,7 @@ void WallboxBLE::begin(const char* addr) {
     // alongside the existing mutexes; no callers yet — this is the
     // null-op scaffolding step. See docs/plans/2.7.0-api-command-async.md.
     if (!_reqQueue) _reqQueue = xQueueCreate(kBleReqQueueDepth, sizeof(BleReq));
+    if (!_reqAdmissionMutex) _reqAdmissionMutex = xSemaphoreCreateMutex();
     if (!_responseMapMutex) _responseMapMutex = xSemaphoreCreateMutex();
     if (!_pendingPubMutex)  _pendingPubMutex  = xSemaphoreCreateMutex();
     if (!_taskHandle) {
@@ -131,6 +142,8 @@ void WallboxBLE::pause(uint32_t ms) {
 }
 
 void WallboxBLE::loop() {
+    _resumeGuard.tick(millis());
+    _reportResumeState();
     if (isPaused()) {
         // Tear down BLE from THIS task's context (not the caller's) so we
         // never race a sendCommand / notification callback. Idempotent —
@@ -140,11 +153,13 @@ void WallboxBLE::loop() {
             _disconnect();
             _state = State::DISCONNECTED;
         }
+        _invalidateChargeRequestsOnDisconnect();
         return;  // skip all further BLE activity during user-requested pause
     }
     switch (_state) {
     case State::DISCONNECTED:
     case State::ERROR:
+        _invalidateChargeRequestsOnDisconnect();
         if (millis() - _lastConnectAttempt >= _connectBackoff) {
             _connect();
         }
@@ -180,7 +195,7 @@ void WallboxBLE::loop() {
         // Zentri/original Pulsar also lacks `ping`; it's detected only at runtime
         // (_isZentri), which does NOT feed isPlus(), so gate on it explicitly or a
         // Zentri keepalives with `ping` and reconnect-loops every PING_INTERVAL_MS.
-        if (millis() - _lastActivityTime >= PING_INTERVAL_MS) {
+        if (!_priorityStopPending.load() && millis() - _lastActivityTime >= PING_INTERVAL_MS) {
             const char* keepalive = (isPlus() || _isZentri) ? bapi::MET_GET_STATUS
                                                             : bapi::MET_PING;
             String resp = _sendCommandDirect(keepalive, "null", 2000);
@@ -197,8 +212,8 @@ void WallboxBLE::loop() {
         // auth). Wtime accepts a 14-char ASCII string:
         //   ss mm hh dd ww MM yy   (ww: weekday Sun=0..Sat=6, yy=year%100)
         // Skips if NTP hasn't synced the gateway yet (year would be 1970).
-        if (_lastTimeSyncMs == 0 ||
-            millis() - _lastTimeSyncMs >= TIME_SYNC_INTERVAL_MS) {
+        if (!_priorityStopPending.load() && (_lastTimeSyncMs == 0 ||
+            millis() - _lastTimeSyncMs >= TIME_SYNC_INTERVAL_MS)) {
             time_t now = time(nullptr);
             struct tm tmu;
             gmtime_r(&now, &tmu);
@@ -224,7 +239,7 @@ void WallboxBLE::loop() {
         }
 
         // Process pending command
-        if (_hasPending) {
+        if (!_priorityStopPending.load() && _hasPending) {
             _hasPending = false;
             String framed = bapi::frame(_pendingCmd);
             if (_chr) {
@@ -247,7 +262,7 @@ void WallboxBLE::loop() {
         // back-channel in step 5.
         if (_reqQueue) {
             BleReq req;
-            if (xQueueReceive(_reqQueue, &req, 0) == pdTRUE) {
+            if (_takeNextRequest(req)) {
                 // Step 9d: honour per-request BAPI timeout if set.
                 // Web handler passes ?wait through so the BAPI roundtrip
                 // matches the HTTP wait — otherwise slow methods like
@@ -262,47 +277,22 @@ void WallboxBLE::loop() {
                 uint32_t to = req.bapiTimeoutMs ? req.bapiTimeoutMs : 5000;
                 String resp;
                 const wb_stop_guard::Kind kind = wb_stop_guard::kindOf(req.met, req.par);
-                if (kind != wb_stop_guard::Kind::None) {
-                    // Every w_cha is checked against a FRESH r_dat (the cache can
-                    // be 10 s old): on a MAX both start and stop toggle an existing
-                    // session (see wb_stop_guard.h).
-                    const uint32_t last = (kind == wb_stop_guard::Kind::Stop) ? _lastStopSentMs
-                                                                              : _lastStartSentMs;
-                    const uint32_t win  = (kind == wb_stop_guard::Kind::Stop) ? wb_stop_guard::kRecentMs
-                                                                              : wb_stop_guard::kRecentStartMs;
-                    const bool recent = last != 0 && (millis() - last) < win;
-                    // Original Pulsar (Zentri radio, no fw_v_ project): its st
-                    // enum differs, so only the time windows apply there.
-                    const bool legacy = _isZentri && _chgProject.length() == 0;
-                    String fresh;
-                    if (!recent && !legacy) fresh = _sendCommandDirect(bapi::MET_GET_STATUS, "null", 3000);
-                    const wb_stop_guard::Verdict v = wb_stop_guard::decide(kind, recent, fresh, legacy);
-                    if (v == wb_stop_guard::Verdict::Send) {
-                        resp = _sendCommandDirect(req.met, req.par, to);
-                        if (kind == wb_stop_guard::Kind::Stop) {
-                            _lastStopSentMs = millis();
-                            _lastStartSentMs = 0;   // a start after this stop is a new one
-                        } else {
-                            _lastStartSentMs = millis();
-                            _lastStopSentMs = 0;    // a stop after this start is a new one
-                        }
-                    } else {
-                        Log.printf("[BLE] %s %s %s: %s\n", req.met, req.par,
-                                   v == wb_stop_guard::Verdict::Skip ? "skipped" : "not sent",
-                                   wb_stop_guard::reason(kind, recent, v));
-                        resp = (v == wb_stop_guard::Verdict::Skip) ? wb_stop_guard::skippedReply(kind)
-                                                                   : wb_stop_guard::unreadableReply();
-                    }
+                if (kind != wb_stop_guard::Kind::None ||
+                    wb_resume_guard::isResumeCommand(req.met, req.par) ||
+                    strcmp(req.met, "gw_reconcile") == 0) {
+                    resp = _executeChargeRequest(req, to);
                 } else {
                     // s_cmode is rejected while the session is still in st 2, so
                     // right after a stop we actually sent, let it settle first.
-                    if (strcmp(req.met, "s_cmode") == 0 && _lastStopSentMs != 0) {
+                    if (strcmp(req.met, "s_cmode") == 0 && _lastStopSentValid) {
                         const uint32_t since = millis() - _lastStopSentMs;
                         if (since < wb_stop_guard::kSettleBeforeCmodeMs)
                             vTaskDelay(pdMS_TO_TICKS(wb_stop_guard::kSettleBeforeCmodeMs - since));
                     }
                     resp = _sendCommandDirect(req.met, req.par, to);
                 }
+                if (kind == wb_stop_guard::Kind::Stop) _finishPriorityStop();
+                _reportResumeState();
                 // Phase 3: hoist the response body into a shared_ptr so
                 // the response map and the MQTT pending-pub ring share
                 // ONE heap allocation instead of two copies. make_shared
@@ -338,16 +328,16 @@ void WallboxBLE::loop() {
         // Main task reads cached results via copyCachedXxx() and publishes.
         {
             uint32_t now = millis();
-            if (now - _lastStatusPoll >= _statusPollMs) {
+            if (!_priorityStopPending.load() && now - _lastStatusPoll >= _statusPollMs) {
                 _lastStatusPoll = now;
                 _pollStatus();
             }
-            if (now - _lastRealtimePoll >= _realtimePollMs) {
+            if (!_priorityStopPending.load() && now - _lastRealtimePoll >= _realtimePollMs) {
                 _lastRealtimePoll = now;
                 _pollRealtime();
                 _pollSettings();   // 5-BAPI chain — but on BLE task, invisible to main
             }
-            if (now - _lastNotifPoll >= NOTIF_POLL_MS) {
+            if (!_priorityStopPending.load() && now - _lastNotifPoll >= NOTIF_POLL_MS) {
                 _lastNotifPoll = now;
                 _pollNotifications();
             }
@@ -356,7 +346,7 @@ void WallboxBLE::loop() {
             // next-charge appears soon after a cold boot and a failed
             // first read self-heals; slow 5-min cadence once populated.
             uint32_t schedInterval = _schedFetched ? SCHED_POLL_MS : SCHED_POLL_MS_INIT;
-            if (now - _lastSchedPoll >= schedInterval) {
+            if (!_priorityStopPending.load() && now - _lastSchedPoll >= schedInterval) {
                 _lastSchedPoll = now;
                 _pollSchedules();
             }
@@ -795,6 +785,8 @@ void WallboxBLE::_connect() {
     // Authenticate if needed (Plus skips read_pin; MAX does the PIN dance)
     if (_authenticate()) {
         _state = State::CONNECTED;
+        _chargeLinkInvalidated = false;
+        _chargeReconnected();
 
         // Read charger identity once per connect — works on MAX + Plus.
         // r_sn_ returns the serial; g_mac returns the charger's MAC addresses.
@@ -1141,21 +1133,18 @@ void WallboxBLE::_notifyCb(NimBLERemoteCharacteristic* chr, uint8_t* data, size_
     // frame rather than race — the command times out and retries.
     SemaphoreHandle_t pm = _instance->_parserMutex;
     if (pm && xSemaphoreTake(pm, pdMS_TO_TICKS(100)) != pdTRUE) return;
-    bool complete = _instance->_parser.feed(data, len);
-    if (complete) {
-        // Move-out: ownership of the parser's accumulated buffer
-        // transfers to _lastResponse instead of being copied.
-        _instance->_lastResponse = _instance->_parser.takeBuffer();
-        _instance->_responseReady = true;
+    for (size_t i = 0; i < len; ++i) {
+        if (!_instance->_parser.feed(data + i, 1)) continue;
+        String response = _instance->_parser.takeBuffer();
         _instance->_seenBapiThisConnection = true;
+        if (_instance->_responseMatcher.accept(response, millis())) {
+            _instance->_lastResponse = std::move(response);
+            _instance->_responseReady = true;
+        } else {
+            Log.println("[BLE] Ignored unmatched, duplicate, or late BAPI response");
+        }
     }
     if (pm) xSemaphoreGive(pm);
-    // Legacy response callback runs OUTSIDE the lock (it may be slow and must not
-    // stall a BAPI round-trip). By here _lastResponse is set and _cmdMutex keeps
-    // the owning caller from resetting until it consumes the response.
-    if (complete && _instance->_responseCb) {
-        _instance->_responseCb(_instance->_lastResponse);
-    }
 }
 
 // 2.7.0 step 5 — defer an MQTT publish to the main task. Called
@@ -1264,41 +1253,10 @@ bool WallboxBLE::tryFetchResponse(uint32_t reqId, String& out) {
     return found;
 }
 
-// 2.7.0 step 2 — non-blocking enqueue of a BAPI request onto the BLE
-// task's internal queue. Returns the assigned request id; 0 on failure
-// (queue full or not initialised). The BLE task drains and dispatches
-// via sendCommand internally; response goes to the RAM map (step 3)
-// keyed by request id; waiter wake-up lands in step 4.
-uint32_t WallboxBLE::enqueueRequest(const char* met, const char* par,
-                                    ReplyMode replyMode, TaskHandle_t waiter,
-                                    uint32_t bapiTimeoutMs) {
-    if (!_reqQueue || !met) return 0;
-    BleReq req = {};
-    // Step 9 hardening: __atomic_fetch_add is lock-free and safe under
-    // the documented concurrent callers (main task via web handler,
-    // BLE task via MQTT callback during sendCommand yield). Loop to
-    // skip the 0 sentinel — under wrap, two racing increments could
-    // both land on 0, so we retry until we get nonzero.
-    uint32_t id;
-    do {
-        id = __atomic_fetch_add(&_nextReqId, 1, __ATOMIC_RELAXED);
-    } while (id == 0);
-    req.reqId      = id;
-    strncpy(req.met, met, sizeof(req.met) - 1);
-    req.met[sizeof(req.met) - 1] = '\0';
-    if (par) {
-        strncpy(req.par, par, sizeof(req.par) - 1);
-        req.par[sizeof(req.par) - 1] = '\0';
-    }
-    req.replyMode      = replyMode;
-    req.waiter         = waiter;
-    req.enqueuedAt     = millis();
-    req.bapiTimeoutMs  = bapiTimeoutMs;
-    if (xQueueSend(_reqQueue, &req, 0) != pdTRUE) {
-        Log.printf("[BLE] enqueueRequest %s — queue full, dropped\n", met);
-        return 0;
-    }
-    return req.reqId;
+void WallboxBLE::_cancelResponseWait() {
+    if (_parserMutex) xSemaphoreTake(_parserMutex, portMAX_DELAY);
+    _responseMatcher.cancel();
+    if (_parserMutex) xSemaphoreGive(_parserMutex);
 }
 
 String WallboxBLE::_sendCommandDirect(const char* met, const char* par, uint32_t timeoutMs) {
@@ -1330,6 +1288,12 @@ String WallboxBLE::_sendCommandDirect(const char* met, const char* par, uint32_t
 
     _lastActivityTime = millis();
 
+    // Never reuse a wire ID during this boot, even across BLE reconnects.
+    if (_nextId == INT_MAX) {
+        Log.println("[BLE] BAPI request IDs exhausted; reboot required");
+        if (_cmdMutex) xSemaphoreGive(_cmdMutex);
+        return "";
+    }
     int id = _nextId++;
     String cmd = bapi::buildCmd(met, par, id);
     String framed = bapi::frame(cmd);
@@ -1340,6 +1304,7 @@ String WallboxBLE::_sendCommandDirect(const char* met, const char* par, uint32_t
     if (_parserMutex) xSemaphoreTake(_parserMutex, portMAX_DELAY);
     _parser.reset();
     _responseReady = false;
+    _responseMatcher.begin(id, millis(), UINT32_MAX);
     if (_parserMutex) xSemaphoreGive(_parserMutex);
 
     Log.printf("[BLE] TX %s\n", met);
@@ -1366,9 +1331,20 @@ String WallboxBLE::_sendCommandDirect(const char* met, const char* par, uint32_t
     uint32_t wStart = millis();
     { char ph[16]; snprintf(ph, sizeof(ph), "w:%s", met); wb_health::setBreadcrumbBapi(ph); }
 
+    // This short admission-locked commitment orders STOP against a positive
+    // dispatch. No lock is held during NimBLE I/O; after commitment the write
+    // is in flight and may still occur even if STOP arrives before the call.
+    const bool chargeWrite = wb_stop_guard::kindOf(met, par) != wb_stop_guard::Kind::None ||
+        wb_resume_guard::isResumeCommand(met, par);
+    if (chargeWrite && !_commitChargeDispatch(met, par, _client && _client->isConnected())) {
+        Log.printf("[BLE] %s cancelled or disconnected before dispatch\n", met);
+        _cancelResponseWait();
+        if (_cmdMutex) xSemaphoreGive(_cmdMutex);
+        return "";
+    }
     if (wlen <= maxChunk) {
-        // Fits in one ATT write — original behaviour (no-response, then with).
-        if (!_chr->writeValue(wp, wlen, false))
+        writeOk = _chr->writeValue(wp, wlen, false);
+        if (!writeOk && !chargeWrite)
             writeOk = _chr->writeValue(wp, wlen, true);
     } else {
         // Fragment: write-no-response in mtu-sized chunks, paced so the
@@ -1400,6 +1376,7 @@ String WallboxBLE::_sendCommandDirect(const char* met, const char* par, uint32_t
                    met, (unsigned)writeMs);
 
     if (!writeOk) {
+        _cancelResponseWait();
         int we = _client ? _client->getLastError() : 0;
         Log.printf("[BLE] Write failed for %s — err=%d %s mtu=%d framelen=%u connected=%d char=%s\n",
                    met, we, bleErrName(we),
@@ -1417,12 +1394,16 @@ String WallboxBLE::_sendCommandDirect(const char* met, const char* par, uint32_t
     // Wait for response — yield to other tasks (web server, OTA) while waiting
     { char ph[16]; snprintf(ph, sizeof(ph), "q:%s", met); wb_health::setBreadcrumbBapi(ph); }  // #168 phase = waiting
     uint32_t start = millis();
+    if (_parserMutex) xSemaphoreTake(_parserMutex, portMAX_DELAY);
+    _responseMatcher.startTimeout(start, timeoutMs);
+    if (_parserMutex) xSemaphoreGive(_parserMutex);
     while (!_responseReady && (millis() - start) < timeoutMs) {
         delay(1);
         if (_yieldCb) _yieldCb();  // let web server + OTA run
     }
 
     if (!_responseReady) {
+        _cancelResponseWait();
         Log.printf("[BLE] Timeout %s (%dms)\n", met, (int)(millis() - start));
         // Check if connection died during wait
         if (_client && !_client->isConnected()) {
@@ -1440,6 +1421,7 @@ String WallboxBLE::_sendCommandDirect(const char* met, const char* par, uint32_t
     // callers; _parserMutex serialises against the host-task notify callback.
     String resp;
     if (_parserMutex) xSemaphoreTake(_parserMutex, portMAX_DELAY);
+    _responseMatcher.cancel();
     resp = std::move(_lastResponse);
     if (_parserMutex) xSemaphoreGive(_parserMutex);
     Log.printf("[BLE] RX %s (%d bytes)\n", met, resp.length());
@@ -1448,6 +1430,7 @@ String WallboxBLE::_sendCommandDirect(const char* met, const char* par, uint32_t
     if (rtMs > _maxRoundTripMs) _maxRoundTripMs = rtMs;
     if (rtMs > 2000)
         Log.printf("[BLE] SLOW round-trip %s: %ums\n", met, (unsigned)rtMs);
+    if (_responseCb) _responseCb(resp);
     if (_cmdMutex) xSemaphoreGive(_cmdMutex);
     return resp;  // RVO + move = zero additional copies on the return
 }
@@ -1513,6 +1496,10 @@ String WallboxBLE::sendCommand(const char* met, const char* par, uint32_t timeou
 }
 
 void WallboxBLE::queueCommand(const char* met, const char* par) {
+    if (_nextId == INT_MAX) {
+        Log.println("[BLE] BAPI request IDs exhausted; command not queued");
+        return;
+    }
     int id = _nextId++;
     _pendingCmd = bapi::buildCmd(met, par, id);
     _hasPending = true;
@@ -1606,13 +1593,18 @@ void WallboxBLE::_pollStatus() {
             // Self-detecting no-op until the Copper mapping is implemented.
             wb_copper::normaliseStatus(resp, (float)_mainsVoltage, _cachedMeterJson);
             _storeCache(_cachedStatusJson, _seqStatus, resp);
+            _observeResume(resp);
             // r_dat may be where this charger reports its current ceiling (#39);
             // capture it here too so the dashboard (which reads the status object)
             // and the setpoint clamps agree regardless of which response carries it.
             JsonDocument sd;
             if (deserializeJson(sd, resp) == DeserializationError::Ok)
                 _captureMaxAvail(sd["r"]);
+        } else if (_resumeGuard.state() == wb_resume_guard::Guard::State::Reconciling) {
+            _observeResume("");
         }
+    } else if (_resumeGuard.state() == wb_resume_guard::Guard::State::Reconciling) {
+        _observeResume("");
     }
     // Energy meter on same cycle — lightweight & useful
     if (_state != State::CONNECTED) return;
@@ -1646,6 +1638,7 @@ void WallboxBLE::_pollStatus() {
     if (nowMs - _lastLsePoll < LSE_POLL_MS) return;
     _lastLsePoll = nowMs;
     String lse = _sendCommandDirect(bapi::MET_GET_LSE);
+    _observeResumePolicy(lse);
     if (!lse.isEmpty()) {
         // r_lse carries the Wallbox account user_id — strip it before
         // caching so it can never reach an MQTT topic, the WS feed, or an
@@ -2083,12 +2076,8 @@ bool WallboxBLE::isPlusCommandFamily() const {
 }
 
 bool WallboxBLE::startStopRedundant(bool wantStart) {
-    // A "start" while already charging, or a "stop" while already stopped, is a
-    // redundant w_cha write. Harmless on most chargers, but some (e.g. Pulsar
-    // Plus USA fw) treat w_cha as a TOGGLE and flip the state the wrong way on a
-    // redundant write. Skipping it makes start/stop idempotent for every surface
-    // (HA switch, HomeKit, dashboard, MQTT). (#23)
-    return wantStart ? isCharging() : !isCharging();
+    if (!wantStart || _resumeGuard.blocksStart()) return false;
+    return isCharging();
 }
 
 bool WallboxBLE::plugReminderActive(uint32_t leadMinutes) {

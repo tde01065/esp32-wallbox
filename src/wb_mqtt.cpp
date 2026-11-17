@@ -4,6 +4,8 @@
 #include "wb_log.h"
 #include "wb_diag.h"
 #include "wb_net.h"
+#include "wb_cmd.h"
+#include "wb_mqtt_transport.h"
 #include <WiFi.h>
 #include <ArduinoJson.h>
 
@@ -25,7 +27,8 @@ static String cmdPrefix()      { return baseTopic() + "/cmd/"; }
 
 WallboxMQTT wallboxMQTT;
 static WiFiClient wifiClient;
-static PubSubClient mqttClient(wifiClient);
+static WBMqttTransport mqttTransport(wifiClient);
+static PubSubClient mqttClient(mqttTransport);
 
 // Static option arrays for the HA discovery `select` entities. Lifted
 // out of sendDiscovery() so the state-machine switch can reference
@@ -275,6 +278,8 @@ void _discPrep() {
 }
 
 void _discSerializeAndPublish(PubSubClient& mqtt, const String& topic) {
+    // State/config remain retained, but HA must never retain command payloads.
+    if (!g_discDoc["command_topic"].isNull()) g_discDoc["retain"] = false;
     serializeJson(g_discDoc, g_discPayload);
     mqtt.beginPublish(topic.c_str(), g_discPayload.length(), true);
     mqtt.print(g_discPayload);
@@ -479,6 +484,7 @@ void WallboxMQTT::loop() {
     // tries to connect to "" forever and churns the publish ring. (#20)
     if (configMgr.get().mqttHost.isEmpty()) return;
     if (!_client->connected()) {
+        _commands.reset(millis());
         // Edge-trigger the disconnect event on the first loop iteration
         // where we notice we're down. _wasConnected guards against
         // double-counting across many reconnect attempts.
@@ -504,10 +510,34 @@ void WallboxMQTT::loop() {
         wb_diag::reportReconnect(wb_diag::Kind::MQTT);
     }
     _client->loop();
+    if (!_client->connected()) {
+        _commands.reset(millis());
+        return;
+    }
+    const bool wasReady = _commands.ready();
+    const auto status = _commands.update(mqttTransport, millis());
+    if (status == WBMqttCommandSession::Status::Failed) {
+        Log.println("[MQTT] Command subscriptions failed/timed out; disconnecting closed");
+        publishAvailability(false);
+        _client->disconnect();
+        _commands.reset(millis());
+        return;
+    }
+    if (!wasReady && _commands.ready()) {
+        publishAvailability(true);
+        if (!_discoveryPublished) {
+            sendDiscovery();
+            _discoveryPublished = true;
+        }
+    }
+    while (_commands.available()) {
+        auto command = _commands.take();
+        _dispatchMessage(command.topic, command.payload);
+    }
 }
 
 bool WallboxMQTT::isConnected() const {
-    return _client && _client->connected();
+    return _client && _client->connected() && _commands.ready();
 }
 
 void WallboxMQTT::_connect() {
@@ -521,6 +551,8 @@ void WallboxMQTT::_connect() {
     // WiFiClient::read() dereferences the NULL handle -> crash. stop() clears
     // the half-open state so connect() always establishes a fresh socket.
     wifiClient.stop();
+    mqttTransport.resetSession();
+    _commands.reset(millis());
 
     const WBConfig& cfg = configMgr.get();
     const char* user = cfg.mqttUser.length() > 0 ? cfg.mqttUser.c_str() : nullptr;
@@ -547,14 +579,14 @@ void WallboxMQTT::_connect() {
     }
 
     // LWT: set availability to offline on disconnect
-    if (_client->connect(cfg.mqttClientId.c_str(), user, pass, avail.c_str(), 0, true, "offline")) {
+    if (_client->connect(cfg.mqttClientId.c_str(), user, pass, avail.c_str(), 0, true, "offline", true)) {
         Log.println("[MQTT] Connected");
         _reconnectGateMs = 5000;   // reset backoff on success
-        _subscribe();
-        publishAvailability(true);
-        if (!_discoveryPublished) {
-            sendDiscovery();
-            _discoveryPublished = true;
+        _commands.reset(millis());
+        publishAvailability(false);
+        if (!_subscribe()) {
+            Log.println("[MQTT] Command subscription write failed; disconnecting closed");
+            _client->disconnect();
         }
     } else {
         Log.printf("[MQTT] Failed, rc=%d\n", _client->state());
@@ -590,14 +622,12 @@ bool WallboxMQTT::_resolveBroker(const String& host, IPAddress& out) {
     return false;
 }
 
-void WallboxMQTT::_subscribe() {
+bool WallboxMQTT::_subscribe() {
     String base = baseTopic();
     String cmdWild = cmdPrefix() + "#";
-    _client->subscribe(cmdWild.c_str());
-    Log.printf("[MQTT] Subscribed to %s\n", cmdWild.c_str());
-
-    _client->subscribe((base + "/config/pin").c_str());
-    _client->subscribe((base + "/bapi").c_str());
+    return _client->subscribe(cmdWild.c_str()) &&
+        _client->subscribe((base + "/config/pin").c_str()) &&
+        _client->subscribe((base + "/bapi").c_str());
 }
 
 void WallboxMQTT::_mqttCallback(char* topic, byte* payload, unsigned int len) {
@@ -606,6 +636,20 @@ void WallboxMQTT::_mqttCallback(char* topic, byte* payload, unsigned int len) {
     p.reserve(len);
     for (unsigned int i = 0; i < len; i++) p += (char)payload[i];
 
+    const auto admission = wallboxMQTT._commands.receive(mqttTransport, t, p);
+    if (admission == WBMqttCommandSession::Admission::Rejected) {
+        Log.printf("[MQTT] Rejected retained/unsafe command on %s\n", topic);
+        wallboxMQTT.publishResponse("charging", "{\"error\":\"retained_or_unsafe_command_rejected\"}");
+        return;
+    }
+    if (admission == WBMqttCommandSession::Admission::Full) {
+        Log.println("[MQTT] Subscription handshake command buffer full; command not accepted");
+        wallboxMQTT.publishResponse("charging", "{\"error\":\"busy\",\"retry\":true}");
+    }
+}
+
+void WallboxMQTT::_dispatchMessage(const String& t, const String& p) {
+    const char* topic = t.c_str();
     Log.printf("[MQTT] Received: %s = %s\n", topic, p.c_str());
 
     String prefix = cmdPrefix();
@@ -643,81 +687,54 @@ void WallboxMQTT::_mqttCallback(char* topic, byte* payload, unsigned int len) {
 }
 
 void WallboxMQTT::_handleCommand(const char* subtopic, const char* payload) {
-    if (!wallboxBLE.isConnected()) {
+    String sub = subtopic;
+    String chargeAction = payload;
+    chargeAction.toLowerCase();
+    const bool stop = sub == "charging" &&
+        (chargeAction == "stop" || chargeAction == "pause" || chargeAction == "2");
+    if (!wallboxBLE.isConnected() && !stop) {
         Log.println("[MQTT] BLE not connected, ignoring command");
+        if (sub == "charging" || sub == "resume_schedule" || sub == "recover_resume")
+            wallboxMQTT.publishResponse("charging", "{\"error\":\"ble_disconnected\",\"retry\":true}");
         return;
     }
 
-    String sub = subtopic;
     String par;
 
-    if (sub == "charging") {
-        // payload: "start", "stop", "pause", or 1/2
-        // w_cha par: 1=start, then EITHER 2 (Pulsar MAX hard stop)
-        // OR 0 (Pulsar Plus family pause). Plus chargers don't accept
-        // par=2 — they ACK the command but the charger keeps charging.
-        // jagheterfredrik/wallbox-ble uses par=0 for the Plus protocol
-        // family and that's what peter-mcc's Plus needed (issue #4 follow-up).
-        // Note: "resume" is NOT routed here — it has a dedicated sub
-        // below that sends s_cmode {"mode":0} (clears schedule override).
+    if (sub == "charging" || sub == "resume_schedule" || sub == "recover_resume") {
         String action = payload;
         action.toLowerCase();
-        int val = 0;
-        if (action == "start" || action == "1") {
-            val = 1;
+        String value;
+        if (sub == "recover_resume") {
+            value = action;
+            action = "recover_resume";
+        } else if (sub == "resume_schedule") {
+            action = "resume";
+        } else if (action == "start" || action == "1") {
+            action = "start";
         } else if (action == "stop" || action == "pause" || action == "2") {
-            // Plus family -> par 0 (pause; a Plus ACKs par 2 but ignores it),
-            // MAX -> par 2 (hard stop). Use the charger's RUNTIME chg_project
-            // self-report, not the statically configured model — a custom model
-            // string made configMgr.isPlusFamily() false for an actual Plus, so
-            // MQTT stop sent par 2 and the charger kept charging while the web/
-            // api path (which already uses the runtime detector) stopped it
-            // correctly (jncanches, forum). Matches wb_cmd.cpp's action=stop.
-            val = wallboxBLE.isPlusCommandFamily() ? 0 : 2;
+            action = "stop";
         } else {
             Log.printf("[CMD] Unknown charging action: %s\n", payload);
             return;
         }
-        // Idempotent start/stop (#23): skip if already in the target state, so a
-        // redundant write can't toggle a charger that treats w_cha as a toggle.
-        if (wallboxBLE.startStopRedundant(val == 1)) {
-            Log.printf("[CMD] charging %s skipped — already in target state\n", payload);
+        const wb_cmd::Plan plan = wb_cmd::buildCommand(action, value, "", "", "");
+        if (plan.outcome == wb_cmd::Plan::RESPOND) {
+            Log.printf("[CMD] MQTT %s: %s\n", action.c_str(), plan.responseJson.c_str());
+            wallboxMQTT.publishResponse("charging", plan.responseJson);
             return;
         }
-        // Pause-aware start (ollitaipale #47): if the charger is schedule/Eco
-        // paused, a bare w_cha start gets re-paused within ~10s. Clear the pause
-        // too (start then s_cmode mode:0), so the charging switch actually
-        // charges. Only when paused; a normal start is unchanged. Mirrors
-        // wb_cmd.cpp's action=start.
-        if (val == 1 && wallboxBLE.schedulePaused()) {
-            // Clear the pause FIRST, then start: s_cmode after the start hands
-            // control to Eco-Smart and re-queues it (measured on a MAX).
-            wallboxBLE.enqueueRequest("s_cmode", "{\"mode\":0}");
-            wallboxBLE.enqueueRequest(bapi::MET_START_STOP, "1");
-        } else {
-            par = String(val);
-            wallboxBLE.enqueueRequest(bapi::MET_START_STOP, par.c_str());
-        }
-
-    } else if (sub == "resume_schedule") {
-        // Clears the schedule/eco-smart manual-override flag — what the Wallbox
-        // app's Resume button does. Idempotent: if nothing is paused there is
-        // nothing to clear, and re-sending it while charging normally would fire
-        // the defensive Stop below and interrupt charging ~10s (ollitaipale #47).
-        if (!wallboxBLE.schedulePaused()) {
-            Log.println("[CMD] resume_schedule skipped — not paused");
+        const uint32_t reqId = wallboxBLE.enqueueRequest(
+            plan.met.c_str(), plan.par.c_str(), WallboxBLE::ReplyMode::MQTT_PUBLISH);
+        if (reqId == 0) {
+            Log.printf("[CMD] MQTT %s not accepted: BLE queue unavailable/full\n", action.c_str());
+            wallboxMQTT.publishResponse("charging", "{\"error\":\"busy\",\"retry\":true}");
             return;
         }
-        // Defensive prefix: send Stop first because s_cmode mode=0 rejects
-        // (subcode 6) when actively charging. But a hard Stop (par=2 on the MAX)
-        // while merely paused/waiting is NOT a no-op — it can fault the charger
-        // (error 114). So gate the Stop on isCharging(), matching the web/async
-        // paths (was unconditional — bug).
-        if (wallboxBLE.isCharging()) {
-            const char* stopPar = wallboxBLE.isPlusCommandFamily() ? "0" : "2";  // runtime chg_project, not static config
-            wallboxBLE.enqueueRequest(bapi::MET_START_STOP, stopPar);
-        }
-        wallboxBLE.enqueueRequest("s_cmode", "{\"mode\":0}");
+        Log.printf("[CMD] MQTT %s accepted by queue (reqId=%u); charger outcome pending\n",
+                   action.c_str(), (unsigned)reqId);
+        if (stop)
+            wallboxMQTT.publishResponse("charging", "{\"status\":\"pending\",\"stop\":\"unconfirmed\"}");
 
     } else if (sub == "current") {
         // payload: integer 6 .. charger-reported ceiling (#39). A fixed 32 A
@@ -944,13 +961,13 @@ void WallboxMQTT::publishSettings(const String& json) {
 }
 
 void WallboxMQTT::publishAvailability(bool online) {
-    if (!isConnected()) return;
+    if (!_client || !_client->connected() || (online && !_commands.ready())) return;
     String topic = availTopic();
     _client->publish(topic.c_str(), online ? "online" : "offline", true);
 }
 
 void WallboxMQTT::publishResponse(const char* method, const String& json) {
-    if (!isConnected()) return;
+    if (!_client || !_client->connected()) return;
     // Never publish an empty payload — HA renders it as state '' and a numeric
     // sensor bound to the topic (e.g. ble_rssi on response/gateway) logs
     // "Invalid state message ''" (#31). Callers mostly guard already; this is

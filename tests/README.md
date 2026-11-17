@@ -1,5 +1,117 @@
 # Tests
 
+## Offline communication regression tests
+
+`python -m unittest tests.stop_guard tests.communication_guard -v` runs every
+native suite without a broker, gateway or charger. The communication tests
+compile production `bapi.cpp` and `wb_mqtt_transport.h`, using the existing
+ArduinoJson and PubSubClient dependencies and minimal host Arduino/socket shims.
+They do not install dependencies or modify the libraries.
+
+BAPI cases cover exact/missing/wrong/invalid IDs, delayed previous replies,
+duplicates, canceled/timed-out windows, timer wrap, responses during writes, and
+fragmented/coalesced JSON. MQTT cases run the real PubSubClient connect,
+subscribe, callback and reconnect paths against scripted socket bytes. They
+cover retained deliveries on every command surface, QoS 1, multi-byte packet
+lengths, matching/rejected/wrong/missing SUBACKs, short writes, live first-command
+buffering, handshake timeout/wrap, and bounded-buffer rejection.
+
+The MQTT session/buffering logic is production code, but the broker and TCP are
+simulated, as is NimBLE in the charge-orchestration tests. Broker ACLs, charger
+response-ID compatibility and physical completion still require supervised
+hardware checks. Other Python modules below target a live gateway and are not
+part of the offline/native command.
+
+## Offline stop-guard regression tests
+
+`python -m unittest tests.stop_guard -v` compiles and exercises the actual
+`src/wb_stop_guard.cpp`, using real ArduinoJson and a minimal host-only Arduino
+String shim. No gateway or charger is contacted. Requires a native `g++`
+compiler (or a compatible compiler command in `CXX`) and ArduinoJson headers
+already present in `.pio/libdeps/*/ArduinoJson/src`. Alternatively, set
+`ARDUINOJSON_INCLUDE` to an existing ArduinoJson `src` directory.
+Temporary binaries are removed after the run; the tests install nothing.
+
+On Windows with Ubuntu WSL and `g++` installed:
+
+```powershell
+$linuxRoot = (wsl -d Ubuntu-24.04 --exec wslpath -u $PWD.Path).Trim()
+wsl -d Ubuntu-24.04 --cd $linuxRoot --exec python3 -m unittest tests.stop_guard -v
+```
+
+Cases cover valid states and the 0.5 kW boundary, malformed/error/incomplete
+responses, missing or invalid fields, recent suppression, and the original
+Pulsar's windows-only exception. A valid state requires a nonnegative integer
+`r.st`; optional `r.cp` must be a finite, nonnegative numeric float value.
+A non-null `error` always makes a state unreadable, even alongside a valid `r`.
+Missing `error` and explicit `error:null` both permit state validation; neither
+can make missing/invalid `r.st` or `r.cp` readable. The null-error cases are
+synthetic compatibility tests, not evidence of a real charger's response format.
+
+The same native runner also compiles the real shared HTTP/MQTT command planner
+and resume interlock. Cached planner inputs are stubbed; state classification
+uses the real guard and ArduinoJson. Scenarios cover a 59-second delayed resume,
+duplicate ON/resume commands after the override clears, stop during pending
+resume, rejected/lost/invalid acknowledgments, unresolved transitions (including
+clock wrap), failed stops, queue-admission planning without side effects, and
+ordinary MAX/Plus start/stop plans.
+
+It also compiles the production `src/wb_charge_control.cpp` unchanged: actual
+queue admission, cancellation generation, request execution, preflight reads,
+resume, stop, and operator recovery. Only FreeRTOS primitives, the BLE transport,
+cached getter inputs, and the clock are stubbed. Deterministic FIFO queues and
+callbacks immediately before and after the production dispatch commitment
+reproduce STOP and expiry at that boundary, STOP during preflight and in-flight
+writes, and stale override flags after charging is
+confirmed. Recovery tests require operator confirmation and two matching fresh
+readings; they reject invalid/active/changed status, revoke timed-out recovery,
+retain pending stops, and reject old ON commands even after recovery completes.
+Regular-queue rejection leaves the cancellation generation unchanged; even a
+rejected duplicate STOP invalidates older positive requests.
+These tests exercise orchestration, not just isolated state-machine decisions.
+They do not emulate NimBLE, ESP32 task scheduling, or the charger's firmware.
+No packages are installed or hardware contacted.
+
+Additional admission scenarios cover 15-second positive-command expiry
+(including 32-bit clock wrap, a full wrap period, and expiry during preflight),
+disconnect during claimed STOP preflight and dispatch, disconnect invalidation,
+reconnect without replaying old STARTs, offline and queue-saturated priority
+STOP, duplicate STOP admission, lost ACK followed by repeated STOP and delayed
+status, and MAX/Plus and legacy Zentri STOP-to-START paths. The
+transport is simulated; these tests do not establish physical charging safety.
+
+Delayed-START regressions admit STOP after the production dispatch commitment
+but before simulated transport submission, for both normal START and resume.
+They cover lost START acknowledgment, disconnect before STOP admission, STOP
+acknowledgment followed by two Paused samples and delayed Charging, rejection of
+later positive commands, and no repeated STOP toggle. The race latch survives
+observations and timeouts. Explicit recovery only reads state, requires its
+second matching sample, and cannot replay positives admitted while blocked.
+Changed status, timeout and a newer STOP revoke recovery without clearing the
+latch. Existing normal MAX/Plus STOP-to-START tests remain unrestricted when
+charging was observed before STOP admission.
+
+Policy-resume orchestration scenarios cover acknowledged resume followed by
+delayed Power Boost approval (`st=10`), waiting for schedule (`st=3`), and waiting
+for solar (`st=18`). They require two fresh post-ACK `r_lse.control_mode=0`
+observations, reject malformed/error/invalid-mode readings, ignore cached
+override changes, accept late policy confirmation, and keep successful policy
+waiting distinct from unresolved execution and physical charging. Duplicate ON,
+STOP before/during/after policy confirmation, a policy pause after charging,
+explicit recovery, and policy-only MQTT updates while charging are covered.
+The `st=2` preflight cases assert an actual `s_cmode` attempt, acceptance only
+after its ACK, and fail-closed rejection/lost-ACK handling without `w_cha`.
+Ordinary start remains independent of policy-resume confirmation.
+
+These are synthetic charger replies, not hardware evidence that every firmware
+accepts `s_cmode` at `st=2` or uses identical policy fields. The real BLE poller
+supplies fresh live-session samples at its existing cadence; native tests drive
+the production policy-observation hook rather than emulating the radio poll loop.
+The current `WB_ASYNC_WEB=0` headless build has no HTTP recovery endpoint:
+operator recovery is available over MQTT, not the live HTTP test suite.
+
+## Live integration tests
+
 Live integration tests run against a real ESP32-S3 gateway over the
 network. They use `requests` and assume the gateway is reachable at
 the env-var-configured IP with web auth credentials.

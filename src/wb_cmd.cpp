@@ -11,12 +11,9 @@ Plan buildCommand(const String& action, const String& value,
                   const String& parParam) {
     Plan p;
 
-    // Idempotent start/stop (#23): skip a start that's already charging, or a
-    // stop that's already stopped. Some chargers (e.g. Pulsar Plus USA fw) treat
-    // a redundant w_cha as a TOGGLE and flip the wrong way; skipping also avoids
-    // a needless BLE round-trip. Report success — already in the target state.
-    if ((action == "start" || action == "stop") &&
-        wallboxBLE.startStopRedundant(action == "start")) {
+    // STOP must reach queue admission even with a paused cache: an older START
+    // may still be queued. Only the BLE task can safely decide to skip its write.
+    if (action == "start" && wallboxBLE.startStopRedundant(true)) {
         Log.printf("[CMD] %s SKIPPED as redundant (isCharging=%d)\n",
                    action.c_str(), (int)wallboxBLE.isCharging());
         p.outcome     = Plan::RESPOND;
@@ -38,18 +35,12 @@ Plan buildCommand(const String& action, const String& value,
 
     p.outcome = Plan::ENQUEUE;
     if (action == "start") {
-        // If the charger is schedule/Eco-Smart paused, a bare w_cha start can be
-        // re-paused within ~10 s (ollitaipale #47): the override flag is still
-        // set. Clear it FIRST, then start. The order matters: s_cmode mode 0
-        // hands control to Eco-Smart, so sent AFTER the start it re-queues the
-        // charge at night (Pulsar MAX, measured 2026-10-27: every overnight start
-        // since at least 19 Oct). Cleared first, the w_cha 1 that follows puts it
-        // in manual and it holds. Only when paused; a normal start is unchanged.
-        // No defensive Stop (that can fault the charger, error 114).
+        // Clearing the override can resume asynchronously. Never follow it
+        // with a start toggle based on a not-yet-updated r_dat snapshot.
+        // The BLE-task interlock also blocks duplicates after this cache clears.
         if (wallboxBLE.schedulePaused()) {
-            wallboxBLE.enqueueRequest("s_cmode", "{\"mode\":0}");  // clear the pause first
-            p.met = bapi::MET_START_STOP;                            // then start (manual)
-            p.par = "1";
+            p.met = "s_cmode";
+            p.par = "{\"mode\":0}";
         } else {
             p.met = bapi::MET_START_STOP;
             p.par = "1";
@@ -68,34 +59,35 @@ Plan buildCommand(const String& action, const String& value,
                    wallboxBLE.chargerProject().c_str(), wallboxBLE.inferredModel().c_str(),
                    (int)wallboxBLE.isPlusCommandFamily(), p.par.c_str());
     }
-    // Resume clears the schedule/eco manual-override flag (r_dat.gen -> 0).
-    // s_cmode mode=0 is rejected (subcode 6) ONLY while actively charging, so we
-    // queue a defensive Stop first in that case alone. Sending the hard Stop
-    // (par=2 on the MAX) when merely paused/waiting is NOT a harmless no-op — it
-    // can fault the charger (error 114), so we skip it unless actually charging.
+    // Resume hands control back to the schedule/Eco-Smart policy.
     else if (action == "resume") {
-        // Idempotent: if nothing is actually paused/overridden there is nothing
-        // to clear. Re-sending resume while charging normally would otherwise
-        // fire the defensive Stop below and interrupt charging for ~10 s — an
-        // automation re-affirming an already-active session every 15 min caused
-        // exactly that (ollitaipale #47, 10/25 drops on the quarter-hour). Skip
-        // when not schedule-paused.
+        if (wallboxBLE.chargingResumeBlocked()) {
+            p.met = "s_cmode";
+            p.par = "{\"mode\":0}";
+            return p;
+        }
+        // No override means nothing to clear. The BLE task also blocks Resume
+        // after confirmed charging, even when this override cache is stale.
         if (!wallboxBLE.schedulePaused()) {
             p.outcome = Plan::RESPOND;
             p.statusCode = 200;
             p.responseJson = "{\"status\":\"ok\",\"skipped\":\"not-paused\"}";
             return p;
         }
-        // End a started session first (s_cmode is rejected while charging AND
-        // while waiting for the car, st 2). Always queued: the BLE-side guard
-        // (wb_stop_guard) sends it only if a FRESH read shows a started
-        // session, so it can never land on a paused one and toggle it back on.
-        // After a stop it actually sends, it lets the session settle before
-        // this s_cmode.
-        const char* stopPar = wallboxBLE.isPlusCommandFamily() ? "0" : "2";
-        wallboxBLE.enqueueRequest(bapi::MET_START_STOP, stopPar);
+        // The BLE task validates fresh state and any post-stop settling.
+        // Only one queue entry is needed, so enqueue failure has no side effects.
         p.met = "s_cmode";
         p.par = "{\"mode\":0}";
+    }
+    else if (action == "recover_resume") {
+        if (value != "confirmed") {
+            p.outcome = Plan::RESPOND;
+            p.statusCode = 400;
+            p.responseJson = "{\"error\":\"operator reconciliation requires value=confirmed\"}";
+            return p;
+        }
+        p.met = "gw_reconcile";
+        p.par = "\"confirmed\"";
     }
     else if (action == "lock") {
         p.met = bapi::MET_LOCK;

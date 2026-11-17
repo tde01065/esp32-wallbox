@@ -48,11 +48,20 @@ Kind kindOf(const char* met, const char* par);
 
 // Is a session started right now, from a fresh r_dat reply?
 // st 1 (charging) or 2 (waiting for the car), or delivering >= 0.5 kW.
-// Returns false for an unparseable / error reply.
+// Returns false for an unreadable reply too; use decide() for safety decisions.
 bool sessionStarted(const String& rdatReply);
 
+// Same fail-closed validation; st 2 alone does not confirm charging.
+bool sessionCharging(const String& rdatReply);
+bool sessionNotStarted(const String& rdatReply);
+
 // The decision for a frame of `kind`, given whether the same kind was sent
-// within its window and a fresh r_dat (empty when it couldn't be read).
+// within its window and a fresh r_dat. A readable response is a deserializable
+// JSON object with a missing/null error and an r object containing a nonnegative
+// integer st. cp may be omitted; when present it must be a finite, nonnegative
+// JSON number representable as float (kW). Missing/invalid st is never stopped.
+// Unreadable responses block both Start and Stop, unless recent-command
+// suppression or the legacy-Pulsar bypass applies (neither needs a fresh read).
 // legacyPulsar: the original Pulsar, where only the time windows apply.
 Verdict decide(Kind kind, bool recentSameKind, const String& fresh, bool legacyPulsar);
 

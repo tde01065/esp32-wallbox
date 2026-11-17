@@ -415,6 +415,184 @@ Optional username/password authentication (Config → Web Security):
 | `wallbox/cmd/timezone` | `Australia/Sydney` (any IANA zone) | Set timezone |
 | `wallbox/bapi` | `{"met":"r_dat","par":null}` | Raw BAPI command |
 
+### Starting from a manual/schedule override
+
+MQTT `cmd/charging=start` and HTTP `action=start` share the same behavior.
+When the manual override is active, start queues only `s_cmode {"mode":0}`:
+it returns control to the charger's schedule/Eco-Smart policy, **not a forced
+manual charge outside that policy**. No `w_cha 1` follows the acknowledgment.
+An ordinary start with no override and no pending resume keeps its existing
+fresh-state start/stop guard.
+
+A resume acknowledgment reports `status=accepted`, `resume=pending`,
+`policy=unconfirmed`, and `charging=pending`. This confirms the command's
+acknowledgment, not that the override has cleared or power is flowing.
+Only two consecutive validated **fresh post-acknowledgment** `r_lse` polls
+with integer `r.control_mode=0` confirm the policy change. A missing/invalid
+reading or active override resets the unconfirmed sample sequence; cached
+`schedulePaused()` changes are never confirmation. The existing approximately
+30-second live-session polling cadence is unchanged.
+
+Confirmed policy with no charging reports `resume=policy-waiting`,
+`policy=confirmed`, `charging=pending`, and `status=ok`, not an error.
+Power Boost/current allocation, schedule windows, and solar availability may
+legitimately delay charging for hours. This state does not time out into
+`unresolved`, and duplicate ON/Resume commands remain blocked: policy success
+does **not** release the toggle safety guard or force manual charging.
+The gateway does not infer a specific waiting reason from `control_mode`.
+
+Physical charging is reported only from validated fresh `r_dat` showing
+`st=1` or at least 0.5 kW. It is independent of policy confirmation:
+`resume=charging` can still have `policy=unconfirmed`. Later policy confirmation
+is also published if charging began first. When a policy-confirmed charging
+session settles paused again, it returns to policy waiting rather than
+enabling a start toggle.
+
+After two minutes **without policy confirmation or physical charging**, the
+diagnostic becomes `unresolved`; this means the outcome cannot be verified,
+not that zero power itself proves failure. Late fresh policy confirmation
+can resolve it without charging. Command errors and lost acknowledgments
+remain `failed` until physical charging or explicit recovery establishes a
+safe outcome; policy samples alone cannot manufacture a missing acknowledgment.
+A previously confirmed policy is retained across missing reads, but a fresh
+explicit `control_mode=1` revokes that confirmation. No timer or policy reading
+automatically sends a fallback `w_cha`.
+
+Confirmed charging makes repeated Resume/ON idempotent even if the cached
+override flag is still set. A fresh actively charging session is never stopped
+just to execute Resume. `st=2` (waiting for car/negotiation) alone neither proves
+charging nor that the override cleared: the gateway attempts `s_cmode {"mode":0}`
+without a defensive stop, and reports acceptance **only if that command was
+actually acknowledged**. If the charger rejects this at `st=2`, the failure is
+reported and interlocked; there is no automatic retry, stop, or start toggle.
+Ordinary nonpaused starts also retain a pending transition after their single
+guarded start write, so an immediate STOP cannot be lost during negotiation.
+
+Positive charge requests expire 15 seconds after admission using a 64-bit
+monotonic clock. The BLE task commits a positive dispatch under the same short
+lock as STOP admission, checking expiry, connection and cancellation there.
+A STOP admitted before that commitment cancels it; a command committed first
+is treated as in flight. The lock is released before BLE I/O, so a STOP or
+disconnect can occur between commitment and the actual transport call; an
+already committed command cannot be recalled. A BLE disconnect invalidates
+queued start/resume requests, which cannot run after reconnect.
+MQTT retained deliveries are rejected before command handling, including
+`cmd/#` (charging, resume and recovery), raw `bapi`, and `config/pin`. A small
+Client adapter exposes the incoming MQTT retain bit without changing
+PubSubClient. Retained command deletion is not used: a successful QoS 0 publish
+cannot prove that the broker authorized deletion. State and discovery remain
+retained; HA discovery explicitly sets command `retain: false`.
+
+Each MQTT reconnect uses a clean session and verifies all three subscription
+IDs and successful SUBACKs before declaring availability online or dispatching
+commands. Live commands arriving before SUBACK are buffered (up to six); buffer
+overflow is reported as busy, not silently treated as accepted. Failed writes,
+rejected/mismatched SUBACKs, or a five-second subscription timeout disconnect
+closed. No buffered command is carried into another MQTT session.
+
+MQTT 3.1.1 forwards a newly published retained message to an already subscribed
+client with RETAIN cleared. That live delivery is indistinguishable from an
+ordinary command and is allowed; its retained replay on reconnect is rejected.
+A publisher/bridge that republishes an old command as a new non-retained message
+also cannot be detected without command IDs/timestamps and protocol changes.
+Keep command retain disabled in all controllers; use MQTT 3.1.1 broker semantics.
+
+BAPI requests contain a top-level numeric `id`; replies must echo that exact ID
+within the active response window. Mismatched, duplicate, timed-out, ID-less or
+unsolicited replies cannot complete a request. Fragmented and coalesced JSON
+responses are handled independently. Wire IDs are not reused across BLE
+reconnects in one boot. Firmware that omits/changes the response ID fails closed
+with timeouts rather than falling back to uncorrelated acknowledgments.
+Correlation proves which request a reply belongs to, not physical completion.
+IDs and interlocks remain RAM-only: reboot-era delayed replies and charger-side
+pending operations are not durably correlated across an ESP32 reboot.
+
+STOP uses a separate priority slot, including when BLE is disconnected or the
+regular queue is full. It cancels older queued start/resume requests; a further
+STOP while the slot is occupied is rejected as busy without replacing the
+pending request. Commands already in flight cannot be preempted. Bytes already
+handed to BLE cannot be recalled; an explicit stop during a write or resume
+retains a stop intent. A STOP whose preflight or dispatch fails before a write
+is retained as `stop-unsent`; after reconnect, fresh charger observations and
+a fresh preflight are required before any toggle. If the link remains up after
+an unreadable preflight, it waits for reconnect or an explicit STOP retry.
+Legacy Zentri status cannot safely guard a deferred toggle or a STOP racing an
+unresolved START, so those cases are reported unconfirmed without a write.
+Legacy recovery is not supported by the gateway. If the
+charger has not started yet, no stop toggle is sent to its paused state. When a fresh status
+shows a started session, the normal stop guard applies the stop once. A skipped
+STOP is only considered settled with explicit zero power and paused/unplugged
+status; other waiting or incomplete readings remain unconfirmed. A failed
+or unconfirmed stop blocks starts rather than automatically retrying a toggle.
+Once a STOP write has been committed but its result is ambiguous, even a
+repeated STOP cannot automatically re-arm a toggle: deliberate recovery is
+required. Acknowledgment alone does not confirm physical stopping.
+Without an unresolved earlier committed START, an acknowledged stop requires
+two consistent fresh zero-power paused/unplugged readings to release its
+interlock, not just one transient status.
+If STOP is admitted before a committed START/resume has been observed charging,
+admission latches delayed-START recovery under the dispatch lock. This includes
+STOP after a lost START acknowledgment or a disconnect. The first STOP remains
+eligible for the existing fresh-state guard; acknowledgment means submitted,
+not physically completed. Two settled readings then report `recovery-required`,
+not unrestricted `idle`. Later charging, policy confirmation, reconnects,
+timeouts and repeated STOPs cannot release that latch or re-arm a STOP toggle.
+START/resume remains blocked until deliberate operator recovery succeeds.
+Replies distinguish STOP `requested`, `submitted`, and `observed-stopped` and
+include `earlier_start: unresolved` and `recovery: required` for the raced case.
+`observed-stopped` records settled observations, not proof that no delayed action
+remains or a guarantee of the current physical state.
+For legacy Zentri, the corresponding settled states are `st=0` or `st=2`;
+its reported power may be synthesized from status, not independently measured.
+The interlock is RAM-only, survives BLE reconnects, and resets on gateway reboot.
+For a failed/unresolved transition, inspect charger state/policy in the Wallbox
+app rather than repeatedly issuing ON or rebooting to bypass the interlock.
+
+#### Deliberate recovery
+
+For `failed`, `unresolved`, `stop-unresolved`, `stop-unsent`, `stop-failed`, or
+`recovery-required`, first reconcile
+the physical charger using the Wallbox app: cancel pending charging/resume,
+leave it paused (or physically unplugged), and stop external controllers from
+issuing commands. Release gateway BLE temporarily if the app needs the link.
+Only after verifying that no resume is outstanding, explicitly confirm recovery:
+
+- MQTT: `<base>/cmd/recover_resume` with payload `confirmed`
+- HTTP, **only in configurations with the HTTP server enabled**:
+  `/api/command?action=recover_resume&value=confirmed`
+
+The current `WB_ASYNC_WEB=0` **headless configuration does not expose the HTTP
+recovery endpoint** (nor `/api/status`); use MQTT recovery and response topics.
+The shared HTTP command semantics apply when that server is enabled, not as an
+alternative reachable endpoint in this headless build.
+
+Confirmation is an operator attestation, not a bypass of state validation.
+The gateway sends no charging command for recovery: it requires a fresh
+`r_dat` with `st=4` (paused) or `st=0` (unplugged), and an explicit numeric
+`cp=0`. It then reports `reconciling` and requires a second, matching fresh
+reading from a later status poll. Missing/invalid power, waiting (`st=2`),
+charging, a changed settled state, or lost status revokes the attempt and keeps
+the previous safety latch (and any pending stop). A reconciliation timeout
+also revokes the attempt; it never grants permission to start.
+
+Recovery cancels older queued positive requests, and ON requests submitted
+while interlocked cannot run later just because recovery completes. A new
+explicit start is required afterward. Legacy Zentri status codes are not
+eligible for this recovery mechanism. Two zero-power readings alone do not
+prove that charger firmware has no delayed operation; this is why the operator
+must reconcile/cancel it first. No automatic retry of `w_cha` is introduced.
+
+`/api/status.charging_resume` (when HTTP is enabled) exposes `idle`, `pending`, `charging`,
+`unresolved`, `failed`, `stop-pending`, `stop-unresolved`, `stop-unsent`, `stopping`, or
+`stop-failed`, plus `reconciling`, `policy-waiting`, and `recovery-required`.
+MQTT publishes transitions and policy-confirmation updates on `<base>/response/charging`, and
+command replies on `<base>/response/<met>`; `<base>` is the gateway's configured
+`wallbox/<device-id>` prefix. A queued STOP reports pending, not physical
+success. If STOP admission fails with `busy`, the new request was not accepted;
+an earlier STOP remains pending, and older positive requests are invalidated.
+HTTP `202` means queue acceptance only; even a completed
+HTTP `200` resume acknowledgment does not mean power is flowing.
+
 ### HTTP `/api/command` query parameters (since 2.7.0)
 
 The gateway also exposes a direct BAPI passthrough at

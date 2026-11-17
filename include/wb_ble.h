@@ -8,6 +8,7 @@
 #include <freertos/queue.h>
 #include <memory>  // shared_ptr for BAPI response drain (task #104 phase 3)
 #include "bapi.h"
+#include "wb_resume_guard.h"
 
 // Wallbox BLE connection manager.
 // Handles connect/reconnect, BAPI framing, PIN auth, notifications.
@@ -86,8 +87,8 @@ public:
     }
 
     // State
-    State state() const { return _state; }
-    bool isConnected() const { return _state == State::CONNECTED; }
+    State state() const { return _state.load(); }
+    bool isConnected() const { return _state.load() == State::CONNECTED; }
     const char* stateStr() const;
 
     // Gate the pending-MQTT-publish ring: the BLE task only queues a response
@@ -166,9 +167,8 @@ public:
     // carConnected(): reflects the cached r_dat status code using the
     // same plugged-in code set as WallboxMQTT::publishCarConnected.
     bool carConnected();
-    // isCharging(): true only when actively charging (cached r_dat.st == 1,
-    // or r_sta.charger_status == 1). Lets Resume skip its defensive hard-Stop
-    // when the charger is merely paused/waiting (error-114 fix).
+    // isCharging(): cached r_dat.st == 1 or r_sta.charger_status == 1.
+    // Resume uses validated fresh status before skipping its policy write.
     bool isCharging();
     // schedulePaused(): manual override active (schedules / Eco-Smart suspended,
     // the Wallbox app's "Resume" state). Authoritative signal is
@@ -176,11 +176,11 @@ public:
     // without control_mode (Zentri) — on the MAX Pro gen is green energy, not a
     // flag. Single source of truth for /api/status + the gateway MQTT payload.
     bool schedulePaused();
-    // startStopRedundant(): true if a start/stop command is a no-op given the
-    // current cached charging state (start while already charging, or stop while
-    // already stopped). Used to make start/stop idempotent so a redundant w_cha
-    // write can't flip the state on chargers that treat it as a toggle (#23).
+    // Cached optimization for already-charging starts only. Stops must always
+    // reach admission, where they can cancel an older queued positive command.
     bool startStopRedundant(bool wantStart);
+    const char* chargingResumeState() const { return _resumeGuard.name(); }
+    bool chargingResumeBlocked() const { return _resumeGuard.blocksStart(); }
     // plugReminderActive(): true when a charge is due within leadMinutes
     // and the car is NOT plugged in. 0 leadMinutes disables the feature.
     bool plugReminderActive(uint32_t leadMinutes);
@@ -345,6 +345,37 @@ public:
     void dismissFirmwareChange() { _fwChanged = false; _prevFw = ""; }
 
 private:
+    struct BleReq;
+    String _executeChargeRequest(const BleReq& req, uint32_t timeoutMs);
+    String _sendChargeGuarded(const char* par, uint32_t timeoutMs, bool deferred = false);
+    String _resumeCharging(uint32_t timeoutMs);
+    String _reconcileResume();
+    bool _chargeCancelled() const { return _executingGeneration != _chargeGeneration.load(); }
+    static uint64_t _chargeNowMs();
+    bool _chargeTransportConnected() const;
+    bool _positiveExpired() const { return _chargeNowMs() - _executingEnqueuedAt >= kPositiveValidityMs; }
+    bool _positiveInvalid() const { return _chargeCancelled() || _positiveExpired() || !isConnected(); }
+    bool _commitChargeDispatch(const char* met, const char* par, bool transportConnected);
+    bool _takeNextRequest(BleReq& req);
+    void _finishPriorityStop();
+    void _invalidateChargeRequestsOnDisconnect();
+    void _chargeReconnected();
+    void _retainUnsentStop();
+    void _observeResume(const String& status);
+    void _observeResumePolicy(const String& fresh);
+    void _reportResumeState(bool force = false);
+    wb_resume_guard::Guard _resumeGuard;
+    wb_resume_guard::Guard::State _reportedResumeState = wb_resume_guard::Guard::State::Idle;
+    // Admission lock is held only for queue insertion/claim, never BLE I/O.
+    SemaphoreHandle_t _reqAdmissionMutex = nullptr;
+    std::atomic<uint32_t> _chargeGeneration{0};
+    uint32_t _executingGeneration = 0;
+    uint64_t _executingEnqueuedAt = 0;
+    uint32_t _recoveryGeneration = 0;
+    bool _chargeWriteCommitted = false;
+    bool _stopAwaitingReconnect = false;
+    bool _chargeLinkInvalidated = false;
+    static const uint32_t kPositiveValidityMs = 15000;
     void _connect();
     void _disconnect();
     bool _authenticate();
@@ -370,10 +401,12 @@ private:
     NimBLEAddress _foundAddr;
     // volatile: written by BLE task (core 1), read by AsyncTCP task (core 0)
     // via isConnected(). Without this the compiler may cache the read.
-    volatile State _state = State::DISCONNECTED;
+    std::atomic<State> _state{State::DISCONNECTED};
     bool _pinRequired = false;
     uint32_t _lastStopSentMs = 0;  // millis() of the last w_cha stop put on the wire (wb_stop_guard)
     uint32_t _lastStartSentMs = 0; // millis() of the last w_cha start put on the wire (wb_stop_guard)
+    bool _lastStopSentValid = false;
+    bool _lastStartSentValid = false;
     bool _isZentri = false;  // set in _connect() when TruConnect module detected (#12)
     bool _meterPresent = true;  // #129: false once r_dca reports error code 4 (no meter)
     // #175: Eco-Smart (solar/green) capability. Default false — treat as
@@ -386,8 +419,10 @@ private:
 
     // Response handling
     bapi::ResponseParser _parser;
+    bapi::ResponseMatcher _responseMatcher;
+    void _cancelResponseWait();
     String _lastResponse;
-    volatile bool _responseReady = false;
+    std::atomic<bool> _responseReady{false};
     ResponseCallback _responseCb = nullptr;
     YieldCallback _yieldCb = nullptr;
 
@@ -500,7 +535,10 @@ private:
         char      par[192];     // BAPI payloads are small; truncate-and-warn
         ReplyMode replyMode;
         TaskHandle_t waiter;    // xTaskNotify target, NULL if fire-and-forget
-        uint32_t  enqueuedAt;   // millis() for timeout / drop-old logic
+        uint64_t  enqueuedAt;   // monotonic milliseconds since boot
+        uint32_t  chargeGeneration;
+        bool      blockedPositive;
+        bool      stopDeferred;
         uint32_t  bapiTimeoutMs;// step 9d: per-request BAPI timeout. 0 =
                                 // use _sendCommandDirect default (5000 ms).
                                 // Web handler sets this to match the caller's
@@ -509,6 +547,9 @@ private:
                                 // was causing 202s on slow methods like gupdc
                                 // even though the caller would have waited.
     };
+    BleReq _priorityStop = {};
+    std::atomic<bool> _priorityStopPending{false};
+    bool _priorityStopInFlight = false;
     // FreeRTOS queue handle, depth kBleReqQueueDepth.
     QueueHandle_t _reqQueue = nullptr;
     static const uint8_t kBleReqQueueDepth = 6;

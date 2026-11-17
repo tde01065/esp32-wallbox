@@ -2,6 +2,7 @@
 
 #include <Arduino.h>
 #include <PubSubClient.h>
+#include "wb_mqtt_transport.h"
 
 // MQTT bridge: publishes charger state, subscribes to commands,
 // sends HA auto-discovery configs.
@@ -48,8 +49,10 @@ private:
     IPAddress _brokerIp;
     bool      _brokerIpValid = false;
     uint32_t  _brokerIpAt    = 0;
-    void _subscribe();
+    bool _subscribe();
     static void _mqttCallback(char* topic, byte* payload, unsigned int len);
+    void _dispatchMessage(const String& topic, const String& payload);
+    WBMqttCommandSession _commands;
 
     // 3.0 task #77 — table-driven discovery dispatcher. Built when
     // WB_DISCOVERY_TABLE_DRIVEN is non-zero; called from tickDiscovery()

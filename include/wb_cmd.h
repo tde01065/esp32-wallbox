@@ -26,9 +26,10 @@ struct Plan {
 // Resolve a command. `value` is used only by action=="current"; `metParam` /
 // `parParam` only by action=="bapi". May perform transport-agnostic side
 // effects on the global charger: wb_control::recordCommand(owner) for
-// charge-affecting actions, and — for "resume" while actively charging — a
-// defensive Stop enqueued ahead of the s_cmode write. enqueueRequest() copies
-// met/par, so the returned Plan only needs to outlive the caller's enqueue call.
+// charge-affecting actions. A paused start resolves to s_cmode only; the BLE
+// task owns the asynchronous resume interlock; Resume never stops an already
+// started session. recover_resume requires explicit operator confirmation.
+// enqueueRequest() copies met/par, so the Plan need only outlive that call.
 Plan buildCommand(const String& action, const String& value,
                   const String& owner, const String& metParam,
                   const String& parParam);

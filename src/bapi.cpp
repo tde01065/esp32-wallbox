@@ -62,6 +62,27 @@ String buildCmd(const char* met, const char* par, int id) {
     return json;
 }
 
+void ResponseMatcher::begin(int id, uint32_t now, uint32_t timeoutMs) {
+    _id = id;
+    _since = now;
+    _timeoutMs = timeoutMs;
+    _active = id >= 0;
+}
+
+bool ResponseMatcher::accept(const String& json, uint32_t now) {
+    if (!_active) return false;
+    if (now - _since >= _timeoutMs) {
+        cancel();
+        return false;
+    }
+    JsonDocument doc;
+    if (deserializeJson(doc, json) != DeserializationError::Ok ||
+        !doc.is<JsonObject>() || !doc["id"].is<int>() ||
+        doc["id"].as<int>() != _id) return false;
+    cancel();
+    return true;
+}
+
 // ---- Response parser ----
 // Responses are raw JSON (no EaE framing). May arrive in multiple
 // BLE notifications (20-byte MTU chunks).

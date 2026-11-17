@@ -2,6 +2,7 @@
 #include "wb_stop_guard.h"
 
 #include <ArduinoJson.h>
+#include <cmath>
 #include <string.h>
 
 namespace wb_stop_guard {
@@ -14,24 +15,53 @@ Kind kindOf(const char* met, const char* par) {
     return Kind::Stop;   // 2 on a MAX, 0 on a Plus / original Pulsar
 }
 
-bool sessionStarted(const String& rdatReply) {
-    if (rdatReply.isEmpty()) return false;
+enum class SessionState { Unreadable, NotStarted, Started };
+
+static SessionState readSessionState(const String& rdatReply, bool* charging = nullptr) {
+    if (rdatReply.isEmpty()) return SessionState::Unreadable;
     JsonDocument d;
-    if (deserializeJson(d, rdatReply) != DeserializationError::Ok) return false;
+    if (deserializeJson(d, rdatReply) != DeserializationError::Ok)
+        return SessionState::Unreadable;
+    const JsonVariantConst error = d["error"];
+    if (!d.is<JsonObject>() || !error.isNull()) return SessionState::Unreadable;
     JsonVariantConst r = d["r"];
-    if (!r.is<JsonObjectConst>()) return false;
-    const int st = r["st"] | -1;
-    if (st == 1 || st == 2) return true;
-    float cp = r["cp"] | 0.0f;
-    return cp >= kDeliveringKw;
+    if (!r.is<JsonObjectConst>()) return SessionState::Unreadable;
+    const JsonVariantConst status = r["st"];
+    if (!status.is<int>() || status.as<int>() < 0) return SessionState::Unreadable;
+    const JsonVariantConst power = r["cp"];
+    float cp = 0.0f;
+    if (!power.isUnbound()) {
+        if (!power.is<float>()) return SessionState::Unreadable;
+        cp = power.as<float>();
+        if (!std::isfinite(cp) || cp < 0.0f) return SessionState::Unreadable;
+    }
+    const int st = status.as<int>();
+    if (charging) *charging = st == 1 || cp >= kDeliveringKw;
+    return (st == 1 || st == 2 || cp >= kDeliveringKw)
+        ? SessionState::Started : SessionState::NotStarted;
+}
+
+bool sessionStarted(const String& rdatReply) {
+    return readSessionState(rdatReply) == SessionState::Started;
+}
+
+bool sessionCharging(const String& rdatReply) {
+    bool charging = false;
+    readSessionState(rdatReply, &charging);
+    return charging;
+}
+
+bool sessionNotStarted(const String& rdatReply) {
+    return readSessionState(rdatReply) == SessionState::NotStarted;
 }
 
 Verdict decide(Kind kind, bool recentSameKind, const String& fresh, bool legacyPulsar) {
     if (kind == Kind::None) return Verdict::Send;
     if (recentSameKind) return Verdict::Skip;
     if (legacyPulsar) return Verdict::Send;   // its status codes differ; windows only
-    if (fresh.isEmpty()) return Verdict::Unreadable;
-    const bool started = sessionStarted(fresh);
+    const SessionState state = readSessionState(fresh);
+    if (state == SessionState::Unreadable) return Verdict::Unreadable;
+    const bool started = state == SessionState::Started;
     if (kind == Kind::Stop) return started ? Verdict::Send : Verdict::Skip;
     return started ? Verdict::Skip : Verdict::Send;   // Start
 }
