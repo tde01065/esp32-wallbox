@@ -17,7 +17,8 @@ lengths, matching/rejected/wrong/missing SUBACKs, short writes, live first-comma
 buffering, handshake timeout/wrap, and bounded-buffer rejection.
 Session-observation cases exercise unknown/invalid samples, model-specific
 status mappings, link and MQTT invalidation, boot-relative sequencing, and
-the 64-bit timestamp and JSON contract. They do not prove physical continuity.
+independent status and lock timestamps, raw candidate markers and the JSON
+contract. They do not prove physical continuity or physical lock enforcement.
 
 The MQTT session/buffering logic is production code, but the broker and TCP are
 simulated, as is NimBLE in the charge-orchestration tests. Broker ACLs, charger

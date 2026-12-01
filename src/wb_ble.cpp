@@ -1689,6 +1689,14 @@ void WallboxBLE::_observeSessionStatus(const String& status) {
     }
 }
 
+void WallboxBLE::_observeSessionLock(const String& realtime) {
+    if (!_cacheMutex) return;
+    if (xSemaphoreTake(_cacheMutex, portMAX_DELAY) == pdTRUE) {
+        _sessionObservation.lockStatus(realtime, _chargeNowMs());
+        xSemaphoreGive(_cacheMutex);
+    }
+}
+
 bool WallboxBLE::copySessionObservation(wb_session_observation::Snapshot& out) {
     if (!_cacheMutex || xSemaphoreTake(_cacheMutex, pdMS_TO_TICKS(50)) != pdTRUE) return false;
     out = _sessionObservation.snapshot();
@@ -1712,6 +1720,8 @@ void WallboxBLE::_pollRealtime() {
         delay(50);
         resp = _sendCommandDirect(bapi::MET_GET_REALTIME);
     }
+    _observeSessionLink();
+    if (_chargeTransportConnected()) _observeSessionLock(resp);
     if (!resp.isEmpty()) {
         _storeCache(_cachedRealtimeJson, _seqRealtime, resp);
         // Keep the discrete lock state fresh. r_lck is only read once (in

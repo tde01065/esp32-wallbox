@@ -492,6 +492,7 @@ private:
     wb_session_observation::Tracker _sessionObservation;
     void _observeSessionLink();
     void _observeSessionStatus(const String& status);
+    void _observeSessionLock(const String& realtime);
     String   _cachedStatusJson, _cachedRealtimeJson, _cachedMeterJson;
     String   _cachedSettingsJson, _cachedNotificationsJson, _cachedLseJson;
     String   _gattTopology;   // captured at connect for the compat report

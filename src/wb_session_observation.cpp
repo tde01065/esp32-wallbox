@@ -20,6 +20,8 @@ void Tracker::invalidate(Reason reason, uint64_t now) {
     _snapshot.hasStatus = false;
     _snapshot.hasPower = false;
     _snapshot.hasUsid = false;
+    _snapshot.hasSessionMarker = false;
+    _snapshot.lock = Lock::Unknown;
     _snapshot.protocol = Protocol::Unknown;
 }
 
@@ -47,10 +49,14 @@ void Tracker::status(const String& json, Protocol protocol, uint64_t now) {
     _snapshot.reason = Reason::Status;
     _snapshot.status = d["r"]["st"].as<int>();
     _snapshot.hasStatus = true;
+    _snapshot.statusUptimeMs = now;
     _snapshot.hasPower = !power.isUnbound();
     _snapshot.powerKw = _snapshot.hasPower ? power.as<float>() : 0;
     _snapshot.hasUsid = !usid.isUnbound();
     _snapshot.usid = _snapshot.hasUsid ? usid.as<uint32_t>() : 0;
+    JsonVariantConst marker = d["r"]["s"];
+    _snapshot.hasSessionMarker = marker.is<uint64_t>();
+    _snapshot.sessionMarker = _snapshot.hasSessionMarker ? marker.as<uint64_t>() : 0;
     _snapshot.protocol = protocol;
     const int st = _snapshot.status;
     _snapshot.plug = Plug::Unknown;
@@ -63,6 +69,27 @@ void Tracker::status(const String& json, Protocol protocol, uint64_t now) {
                  st == 8 || st == 10 || st == 11 || st == 12 || st == 13 || st == 18)
             _snapshot.plug = Plug::Connected;
     }
+}
+
+void Tracker::lockStatus(const String& json, uint64_t now) {
+    JsonDocument d;
+    ++_snapshot.sequence;
+    _snapshot.uptimeMs = now;
+    _snapshot.lock = Lock::Unknown;
+    if (!_snapshot.bleConnected || deserializeJson(d, json) != DeserializationError::Ok ||
+        !d.is<JsonObject>() || !d["error"].isNull() || !d["r"].is<JsonObjectConst>() ||
+        !d["r"]["lock_status"].is<int>()) {
+        _snapshot.reason = Reason::InvalidLock;
+        return;
+    }
+    const int lock = d["r"]["lock_status"].as<int>();
+    if (lock != 0 && lock != 1) {
+        _snapshot.reason = Reason::InvalidLock;
+        return;
+    }
+    _snapshot.lock = lock == 1 ? Lock::Locked : Lock::Unlocked;
+    _snapshot.lockUptimeMs = now;
+    _snapshot.reason = Reason::LockStatus;
 }
 
 String serialize(const Snapshot& s, const char* bootId) {
@@ -84,14 +111,25 @@ String serialize(const Snapshot& s, const char* bootId) {
     case Reason::MqttConnected: reason = "mqtt_connected"; break;
     case Reason::InvalidStatus: reason = "invalid_status"; break;
     case Reason::Status: reason = "status"; break;
+    case Reason::LockStatus: reason = "lock_status"; break;
+    case Reason::InvalidLock: reason = "invalid_lock"; break;
     }
     d["reason"] = reason;
     if (s.hasStatus) d["status"] = s.status;
     else d["status"] = nullptr;
+    if (s.hasStatus) d["status_uptime_ms"] = s.statusUptimeMs;
+    else d["status_uptime_ms"] = nullptr;
     if (s.hasPower) d["power_kw"] = s.powerKw;
     else d["power_kw"] = nullptr;
     if (s.hasUsid) d["usid"] = s.usid;
     else d["usid"] = nullptr;
+    if (s.hasSessionMarker) d["s"] = s.sessionMarker;
+    else d["s"] = nullptr;
+    if (s.lock == Lock::Locked) d["lock_status"] = 1;
+    else if (s.lock == Lock::Unlocked) d["lock_status"] = 0;
+    else d["lock_status"] = nullptr;
+    if (s.lock != Lock::Unknown) d["lock_uptime_ms"] = s.lockUptimeMs;
+    else d["lock_uptime_ms"] = nullptr;
     d["protocol"] = s.protocol == Protocol::MaxPlus ? "max_plus"
                   : s.protocol == Protocol::Zentri ? "zentri" : "unknown";
     String out;

@@ -20,16 +20,28 @@ Neither availability nor a retained `car_connected` message proves freshness.
 | `version` | Integer `1`. |
 | `boot_id` | Random 128-bit hexadecimal identifier generated for this gateway boot. |
 | `sequence` | Increasing observation/invalidation number within the boot; skipped numbers are possible. |
-| `uptime_ms` | Gateway monotonic milliseconds when that observation or invalidation was recorded, not wall-clock time or time of delivery. |
+| `uptime_ms` | Gateway monotonic milliseconds when the latest event was recorded, not wall-clock time or time of delivery. It is not necessarily the sample time of every field. |
 | `link_epoch` | BLE connection count within the boot, **not** a vehicle connection identifier. |
 | `ble_connected` | Gateway's observed BLE transport state, not a guarantee of current radio connectivity. |
 | `plug_state` | `connected`, `disconnected`, or `unknown`, based only on the latest sampled status and selected model mapping. These are observations, not proof of physical connection or removal. |
 | `continuity` | Always `unproven`. No v1 value grants authorization. |
-| `reason` | `startup`, `ble_connected`, `ble_disconnected`, `mqtt_connected`, `invalid_status`, or `status`. |
+| `reason` | `startup`, `ble_connected`, `ble_disconnected`, `mqtt_connected`, `invalid_status`, `status`, `lock_status`, or `invalid_lock`. |
 | `status` | Raw `r_dat.r.st`, or null. |
+| `status_uptime_ms` | Monotonic time of the `r_dat` sample used for `status`, `power_kw`, `usid`, `s` and `plug_state`, or null. |
 | `power_kw` | Raw `r_dat.r.cp`, or null if absent. This is not a commanded-current value and may be absent on legacy devices. |
 | `usid` | Raw nonnegative `r_dat.r.usid`, or null if absent. Its connection identity semantics are unverified. |
+| `s` | Raw nonnegative integer `r_dat.r.s`, or null when absent or invalid; 0 is preserved. Candidate marker only, not a proven physical connection ID. |
+| `lock_status` | Independently sampled `r_sta.r.lock_status`: 1 locked, 0 unlocked, or null unknown/unavailable; never inferred from `st`. |
+| `lock_uptime_ms` | Monotonic time of the valid `r_sta` lock sample, or null when lock state is unknown. |
 | `protocol` | `max_plus`, `zentri`, or `unknown`; mapping selection is best effort, not a compatibility guarantee. |
+
+Status and lock are sampled separately, normally every 10 and 30 seconds,
+respectively, subject to configuration and BLE activity. A status event does
+not refresh the lock sample or vice versa. A failed, missing, malformed or
+unsupported lock reading sets `lock_status` to null; BLE and MQTT
+invalidation clear both samples. Consumers must assess the freshness of each
+sample independently. Lock reporting is a charger-reported observation, not an
+independent electrical measurement or proof that a lock command has completed.
 
 Unknown includes unsupported models, unreadable/invalid status, locked status
 6 and status 19. MAX/Plus status 0 is reported as observed disconnected and
@@ -42,8 +54,33 @@ restart must invalidate any authorization whose continuity is uncertain.
 Even without such an interruption, a quick replug can occur between samples.
 Consumers must reject stale, retained, duplicate and out-of-order data, check
 the boot ID, sequence and their own receive-time freshness, and fail closed.
-New boot IDs, link epochs or `usid` values do not prove a new physical session
+New boot IDs, link epochs, `usid` or `s` values do not prove a new physical session
 and cannot rule out an unseen new one.
+
+## Operator-supplied physical observations
+
+The operator reported the following physical tests or prior experience on a
+Pulsar MAX Pro with application firmware 6.14.7 on 2026-12-01; these were not
+independently reproduced in this work and must not be generalized to other
+firmware or chargers:
+
+- STOP did not prevent autonomous charging after unplug/replug.
+- Locking did not interrupt ongoing charging; locking prevented charging on
+  the next physical connection. An established locked session permitted
+  renewed vehicle energy demand after battery charging completed.
+- Unlocking with a vehicle connected could automatically initiate charging;
+  a paused session could be resumed with the charging switch.
+- The operator supplied `r_dat` samples: paused original connection
+  `st=4, s=1795971441, usid=1`; physically disconnected `st=0, s=0, usid=1`;
+  reconnected and charging `st=1, s=1796118806, usid=1`. These suggest `s` as
+  a candidate marker, not a verified identity; `usid` did not distinguish those
+  connections. Stability and semantics of `s` across all states remain unknown.
+
+The operator explicitly accepts **lock persistence across reboot and
+communication loss as an unverified assumption**, not a proven behavior. Lock
+continuity through gateway, charger or network failures, lock behavior across
+all pending/queued states, and physical energy enforcement remain unverified.
+This firmware does not add lock control or treat that assumption as evidence.
 
 The existing `<base>/response/charging` is non-retained, uncorrelated and may
 be lost. `requested`/`stop-pending` means intent retained, `submitted`/
@@ -85,7 +122,7 @@ energization, command error, missing telemetry or unsafe current.
 1. **Identity and locked ambiguity.** With no commands pending, sample
    unplugged and plugged states, then lock/unlock each manually and sample
    again. Record `st`, `charger_status`, `usid`, power and cable state, including
-   both locked-with-car and locked-without-car. Repeat plug cycles with the same
+   both locked-with-car and locked-without-car, and raw `s`. Repeat plug cycles with the same
    and a second vehicle, including a replug within one poll interval. Expected:
    unknown is acceptable for ambiguous states; any changed or reused `usid`,
    missed edge or mixed status sample rules out treating it as a proven epoch.
