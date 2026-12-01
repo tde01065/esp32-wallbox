@@ -25,26 +25,32 @@ Neither availability nor a retained `car_connected` message proves freshness.
 | `ble_connected` | Gateway's observed BLE transport state, not a guarantee of current radio connectivity. |
 | `plug_state` | `connected`, `disconnected`, or `unknown`, based only on the latest sampled status and selected model mapping. These are observations, not proof of physical connection or removal. |
 | `continuity` | Always `unproven`. No v1 value grants authorization. |
-| `reason` | `startup`, `ble_connected`, `ble_disconnected`, `mqtt_connected`, `invalid_status`, `status`, `lock_status`, or `invalid_lock`. |
+| `reason` | `startup`, `ble_connected`, `ble_disconnected`, `mqtt_connected`, `invalid_status`, `status`, `lock_status`, or `invalid_lock`. `invalid_lock` may accompany a valid `charger_status`. |
 | `status` | Raw `r_dat.r.st`, or null. |
 | `status_uptime_ms` | Monotonic time of the `r_dat` sample used for `status`, `power_kw`, `usid`, `s` and `plug_state`, or null. |
 | `power_kw` | Raw `r_dat.r.cp`, or null if absent. This is not a commanded-current value and may be absent on legacy devices. |
 | `usid` | Raw nonnegative `r_dat.r.usid`, or null if absent. Its connection identity semantics are unverified. |
-| `s` | Raw nonnegative integer `r_dat.r.s`, or null when absent or invalid; 0 is preserved. Candidate marker only, not a proven physical connection ID. |
+| `s` | Raw nonnegative integer `r_dat.r.s`, or null when absent or invalid; 0 is preserved. On the tested charger it marks an established charging session, not physical connection or proven continuity. |
 | `lock_status` | Independently sampled `r_sta.r.lock_status`: 1 locked, 0 unlocked, or null unknown/unavailable; never inferred from `st`. |
 | `lock_uptime_ms` | Monotonic time of the valid `r_sta` lock sample, or null when lock state is unknown. |
+| `charger_status` | Raw nonnegative integer `r_sta.r.charger_status`, or null when absent or invalid. |
+| `charger_status_uptime_ms` | Monotonic time of the valid `r_sta` charger-status sample, or null when unavailable. |
 | `protocol` | `max_plus`, `zentri`, or `unknown`; mapping selection is best effort, not a compatibility guarantee. |
 
-Status and lock are sampled separately, normally every 10 and 30 seconds,
-respectively, subject to configuration and BLE activity. A status event does
-not refresh the lock sample or vice versa. A failed, missing, malformed or
-unsupported lock reading sets `lock_status` to null; BLE and MQTT
-invalidation clear both samples. Consumers must assess the freshness of each
-sample independently. Lock reporting is a charger-reported observation, not an
-independent electrical measurement or proof that a lock command has completed.
+`r_dat` and `r_sta` are sampled separately, normally every 10 and 30 seconds,
+respectively, subject to configuration and BLE activity. An `r_dat` event does
+not refresh `r_sta` fields or vice versa. Each `r_sta` field is validated
+independently: a missing or invalid field clears that field and its timestamp;
+an invalid response clears both. An invalid `r_dat` sample or BLE or MQTT
+invalidation clears all samples. Consumers must assess the freshness of each
+sample independently, including elapsed time since receipt; a new observation
+event does not make an older field fresh. Lock reporting is a charger-reported
+observation, not an independent electrical measurement or proof that a lock
+command has completed.
 
-Unknown includes unsupported models, unreadable/invalid status, locked status
-6 and status 19. MAX/Plus status 0 is reported as observed disconnected and
+The gateway's `plug_state` remains unknown for unsupported models,
+unreadable/invalid status, and `r_dat` status 6 or 19. MAX/Plus status 0 is
+reported as observed disconnected and
 1, 2, 3, 4, 5, 8, 10, 11, 12, 13 and 18 as observed connected; Zentri 0 is
 observed disconnected and 1–4 connected. Even these classifications are not
 reliable enough to authorize a connection. Model changes, firmware differences,
@@ -56,6 +62,21 @@ Consumers must reject stale, retained, duplicate and out-of-order data, check
 the boot ID, sequence and their own receive-time freshness, and fail closed.
 New boot IDs, link epochs, `usid` or `s` values do not prove a new physical session
 and cannot rule out an unseen new one.
+
+For the specifically tested Pulsar MAX Pro with application firmware 6.14.7,
+the operator observed `lock_status=1` with `charger_status=19` when connected,
+and `lock_status=1` with `charger_status=6` when disconnected. A consumer may
+use those paired, fresh raw observations as model- and firmware-specific
+physical connection observations; it must report unknown for missing, stale,
+contradictory or unsupported observations. Do not extend this mapping to other
+models or firmware. It does not establish a charging session or continuity.
+The retained `car_connected` boolean alone must not be used to authorize unlock.
+The gateway's `<base>/response/gateway` exposes `chg_project` and
+`chg_app_fw` from `fw_v_`, but they are read at BLE initialization, have no
+identity freshness timestamp, and can retain earlier values after a failed
+read. The project identifies a family, not necessarily the Pro variant. They
+alone cannot prove the model and current firmware for this mapping; consumers
+need independently reliable identity and must fail closed when it is uncertain.
 
 ## Operator-supplied physical observations
 
@@ -72,15 +93,28 @@ firmware or chargers:
   a paused session could be resumed with the charging switch.
 - The operator supplied `r_dat` samples: paused original connection
   `st=4, s=1795971441, usid=1`; physically disconnected `st=0, s=0, usid=1`;
-  reconnected and charging `st=1, s=1796118806, usid=1`. These suggest `s` as
-  a candidate marker, not a verified identity; `usid` did not distinguish those
-  connections. Stability and semantics of `s` across all states remain unknown.
+  reconnected and charging `st=1, s=1796118806, usid=1`. Further supervised
+  testing found locked with vehicle connected `st=6, s=0, charger_status=19,
+  lock_status=1`; locked with vehicle disconnected `charger_status=6,
+  lock_status=1`. Locking prevented autonomous charging after disconnect,
+  driving away and reconnecting. `s` reset on disconnect, remained zero on
+  locked reconnection, and became positive when a new charging session was
+  established; `usid` remained 1 across multiple physical connections. These
+  observations do not establish `s` as a physical connection ID or prove
+  continuity, and its behavior across all states remains unknown.
 
 The operator explicitly accepts **lock persistence across reboot and
 communication loss as an unverified assumption**, not a proven behavior. Lock
 continuity through gateway, charger or network failures, lock behavior across
 all pending/queued states, and physical energy enforcement remain unverified.
 This firmware does not add lock control or treat that assumption as evidence.
+
+The MQTT current command admits a valid current regardless of reported lock
+state and queues the `w_mxI` BLE write, but is fire-and-forget: queue admission
+and charger response are not published as confirmation. A fresh `r_dat.r.cur`
+readback is needed to verify the requested limit. The charger accepting and
+reporting a current change while locked has not been physically verified; a
+missing or mismatched readback must not be bypassed.
 
 The existing `<base>/response/charging` is non-retained, uncorrelated and may
 be lost. `requested`/`stop-pending` means intent retained, `submitted`/

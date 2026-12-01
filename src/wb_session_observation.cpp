@@ -22,6 +22,7 @@ void Tracker::invalidate(Reason reason, uint64_t now) {
     _snapshot.hasUsid = false;
     _snapshot.hasSessionMarker = false;
     _snapshot.lock = Lock::Unknown;
+    _snapshot.hasChargerStatus = false;
     _snapshot.protocol = Protocol::Unknown;
 }
 
@@ -76,9 +77,19 @@ void Tracker::lockStatus(const String& json, uint64_t now) {
     ++_snapshot.sequence;
     _snapshot.uptimeMs = now;
     _snapshot.lock = Lock::Unknown;
+    _snapshot.hasChargerStatus = false;
     if (!_snapshot.bleConnected || deserializeJson(d, json) != DeserializationError::Ok ||
-        !d.is<JsonObject>() || !d["error"].isNull() || !d["r"].is<JsonObjectConst>() ||
-        !d["r"]["lock_status"].is<int>()) {
+        !d.is<JsonObject>() || !d["error"].isNull() || !d["r"].is<JsonObjectConst>()) {
+        _snapshot.reason = Reason::InvalidLock;
+        return;
+    }
+    JsonVariantConst chargerStatus = d["r"]["charger_status"];
+    if (chargerStatus.is<int>() && chargerStatus.as<int>() >= 0) {
+        _snapshot.hasChargerStatus = true;
+        _snapshot.chargerStatus = chargerStatus.as<int>();
+        _snapshot.chargerStatusUptimeMs = now;
+    }
+    if (!d["r"]["lock_status"].is<int>()) {
         _snapshot.reason = Reason::InvalidLock;
         return;
     }
@@ -130,6 +141,10 @@ String serialize(const Snapshot& s, const char* bootId) {
     else d["lock_status"] = nullptr;
     if (s.lock != Lock::Unknown) d["lock_uptime_ms"] = s.lockUptimeMs;
     else d["lock_uptime_ms"] = nullptr;
+    if (s.hasChargerStatus) d["charger_status"] = s.chargerStatus;
+    else d["charger_status"] = nullptr;
+    if (s.hasChargerStatus) d["charger_status_uptime_ms"] = s.chargerStatusUptimeMs;
+    else d["charger_status_uptime_ms"] = nullptr;
     d["protocol"] = s.protocol == Protocol::MaxPlus ? "max_plus"
                   : s.protocol == Protocol::Zentri ? "zentri" : "unknown";
     String out;

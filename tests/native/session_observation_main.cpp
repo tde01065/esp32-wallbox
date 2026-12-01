@@ -103,4 +103,47 @@ int main() {
     t.link(true, 112);
     t.status("{\"r\":{\"st\":6,\"s\":42}}", Protocol::MaxPlus, 113);
     assert(t.snapshot().lock == Lock::Unknown && t.snapshot().plug == Plug::Unknown);
+
+    // Actual locked MAX Pro samples: a session marker is not a plug prerequisite.
+    t.status("{\"r\":{\"st\":6,\"s\":0,\"usid\":1}}", Protocol::MaxPlus, 120);
+    t.lockStatus("{\"r\":{\"lock_status\":1,\"charger_status\":19}}", 121);
+    s = t.snapshot();
+    assert(s.plug == Plug::Unknown && s.sessionMarker == 0 && s.usid == 1);
+    assert(s.lock == Lock::Locked && s.hasChargerStatus && s.chargerStatus == 19);
+    assert(s.statusUptimeMs == 120 && s.lockUptimeMs == 121 && s.chargerStatusUptimeMs == 121);
+    assert(deserializeJson(d, serialize(s, "boot")).code() == DeserializationError::Ok);
+    assert(d["charger_status"] == 19 && d["charger_status_uptime_ms"] == 121);
+    t.lockStatus("{\"r\":{\"lock_status\":1,\"charger_status\":6}}", 122);
+    s = t.snapshot();
+    assert(s.lock == Lock::Locked && s.chargerStatus == 6 && s.chargerStatusUptimeMs == 122);
+    assert(s.statusUptimeMs == 120 && s.sessionMarker == 0);
+    t.status("{\"r\":{\"st\":1,\"s\":1796118806,\"usid\":1}}", Protocol::MaxPlus, 123);
+    assert(t.snapshot().chargerStatusUptimeMs == 122 && t.snapshot().sessionMarker == 1796118806);
+    // Partial fields are independent; invalid samples never retain prior values.
+    t.lockStatus("{\"r\":{\"lock_status\":\"1\",\"charger_status\":19}}", 124);
+    s = t.snapshot();
+    assert(s.lock == Lock::Unknown && s.reason == Reason::InvalidLock);
+    assert(s.hasChargerStatus && s.chargerStatus == 19 && s.chargerStatusUptimeMs == 124);
+    for (const char* value : {"null", "\"19\"", "-1", "1.5", "true", "[]", "{}"}) {
+        const std::string input = std::string("{\"r\":{\"lock_status\":1,\"charger_status\":") + value + "}}";
+        t.lockStatus(input.c_str(), 125);
+        s = t.snapshot();
+        assert(s.lock == Lock::Locked && !s.hasChargerStatus && s.lockUptimeMs == 125);
+        assert(deserializeJson(d, serialize(s, "boot")).code() == DeserializationError::Ok);
+        assert(d["charger_status"].isNull() && d["charger_status_uptime_ms"].isNull());
+    }
+    t.lockStatus("{\"r\":{\"lock_status\":1}}", 126);
+    assert(!t.snapshot().hasChargerStatus);
+    t.lockStatus("{\"r\":{\"charger_status\":0}}", 127);
+    assert(t.snapshot().lock == Lock::Unknown && t.snapshot().hasChargerStatus && t.snapshot().chargerStatus == 0);
+    t.lockStatus("{\"error\":1,\"r\":{\"lock_status\":1,\"charger_status\":19}}", 128);
+    assert(t.snapshot().lock == Lock::Unknown && !t.snapshot().hasChargerStatus);
+    t.lockStatus("{\"r\":{\"lock_status\":1,\"charger_status\":19}}", 129);
+    t.invalidate(Reason::MqttConnected, 130);
+    assert(!t.snapshot().hasChargerStatus && t.snapshot().lock == Lock::Unknown);
+    t.lockStatus("{\"r\":{\"lock_status\":1,\"charger_status\":19}}", 131);
+    t.link(false, 132);
+    assert(!t.snapshot().hasChargerStatus && t.snapshot().lock == Lock::Unknown);
+    t.lockStatus("{\"r\":{\"lock_status\":1,\"charger_status\":19}}", 133);
+    assert(!t.snapshot().hasChargerStatus);
 }

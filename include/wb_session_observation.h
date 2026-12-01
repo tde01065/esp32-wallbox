@@ -29,6 +29,9 @@ struct Snapshot {
     uint64_t sessionMarker = 0;
     Lock lock = Lock::Unknown;
     uint64_t lockUptimeMs = 0;
+    bool hasChargerStatus = false;
+    int chargerStatus = 0;
+    uint64_t chargerStatusUptimeMs = 0;
     Protocol protocol = Protocol::Unknown;
 };
 
