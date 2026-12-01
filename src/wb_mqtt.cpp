@@ -918,6 +918,12 @@ void WallboxMQTT::publishRealtime(const String& json) {
     _client->endPublish();
 }
 
+bool WallboxMQTT::publishSessionObservation(const String& json) {
+    if (!isConnected()) return false;
+    const String topic = baseTopic() + "/session_observation";
+    return _client->publish(topic.c_str(), json.c_str(), false);
+}
+
 void WallboxMQTT::publishCarConnected(const String& statusJson, const String& realtimeJson) {
     if (!isConnected()) return;
     int st = -1, cs = -1;

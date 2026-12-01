@@ -9,6 +9,7 @@
 #include <memory>  // shared_ptr for BAPI response drain (task #104 phase 3)
 #include "bapi.h"
 #include "wb_resume_guard.h"
+#include "wb_session_observation.h"
 
 // Wallbox BLE connection manager.
 // Handles connect/reconnect, BAPI framing, PIN auth, notifications.
@@ -181,6 +182,8 @@ public:
     bool startStopRedundant(bool wantStart);
     const char* chargingResumeState() const { return _resumeGuard.name(); }
     bool chargingResumeBlocked() const { return _resumeGuard.blocksStart(); }
+    bool copySessionObservation(wb_session_observation::Snapshot& out);
+    bool invalidateSessionObservation(wb_session_observation::Snapshot& out);
     // plugReminderActive(): true when a charge is due within leadMinutes
     // and the car is NOT plugged in. 0 leadMinutes disables the feature.
     bool plugReminderActive(uint32_t leadMinutes);
@@ -486,6 +489,9 @@ private:
     // is not thread-safe), but the BAPI traffic that drives it no
     // longer blocks main loop iterations.
     SemaphoreHandle_t _cacheMutex = nullptr;
+    wb_session_observation::Tracker _sessionObservation;
+    void _observeSessionLink();
+    void _observeSessionStatus(const String& status);
     String   _cachedStatusJson, _cachedRealtimeJson, _cachedMeterJson;
     String   _cachedSettingsJson, _cachedNotificationsJson, _cachedLseJson;
     String   _gattTopology;   // captured at connect for the compat report

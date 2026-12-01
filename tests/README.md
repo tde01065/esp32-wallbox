@@ -15,6 +15,9 @@ subscribe, callback and reconnect paths against scripted socket bytes. They
 cover retained deliveries on every command surface, QoS 1, multi-byte packet
 lengths, matching/rejected/wrong/missing SUBACKs, short writes, live first-command
 buffering, handshake timeout/wrap, and bounded-buffer rejection.
+Session-observation cases exercise unknown/invalid samples, model-specific
+status mappings, link and MQTT invalidation, boot-relative sequencing, and
+the 64-bit timestamp and JSON contract. They do not prove physical continuity.
 
 The MQTT session/buffering logic is production code, but the broker and TCP are
 simulated, as is NimBLE in the charge-orchestration tests. Broker ACLs, charger

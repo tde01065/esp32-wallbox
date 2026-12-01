@@ -1,0 +1,142 @@
+# M3 session observation and commissioning
+
+This is diagnostic groundwork, not connection-scoped authorization or an
+energy-access interlock. It does not change commands, Power Boost, native
+schedules, or manual operation. A sampled plug indication cannot detect a
+disconnect and reconnect between polls. The charger may energize autonomously
+before an external controller can act.
+
+## MQTT contract, version 1
+
+The gateway publishes non-retained JSON to
+`wallbox/<haDeviceId>/session_observation` after each status observation or
+invalidation. MQTT is QoS 0; deliveries may be dropped or coalesced, and the
+subscriber may miss transitions. A new MQTT session starts with an unknown
+observation; a later status poll is required to report a plug indication.
+Neither availability nor a retained `car_connected` message proves freshness.
+
+| Field | Meaning |
+|---|---|
+| `version` | Integer `1`. |
+| `boot_id` | Random 128-bit hexadecimal identifier generated for this gateway boot. |
+| `sequence` | Increasing observation/invalidation number within the boot; skipped numbers are possible. |
+| `uptime_ms` | Gateway monotonic milliseconds when that observation or invalidation was recorded, not wall-clock time or time of delivery. |
+| `link_epoch` | BLE connection count within the boot, **not** a vehicle connection identifier. |
+| `ble_connected` | Gateway's observed BLE transport state, not a guarantee of current radio connectivity. |
+| `plug_state` | `connected`, `disconnected`, or `unknown`, based only on the latest sampled status and selected model mapping. These are observations, not proof of physical connection or removal. |
+| `continuity` | Always `unproven`. No v1 value grants authorization. |
+| `reason` | `startup`, `ble_connected`, `ble_disconnected`, `mqtt_connected`, `invalid_status`, or `status`. |
+| `status` | Raw `r_dat.r.st`, or null. |
+| `power_kw` | Raw `r_dat.r.cp`, or null if absent. This is not a commanded-current value and may be absent on legacy devices. |
+| `usid` | Raw nonnegative `r_dat.r.usid`, or null if absent. Its connection identity semantics are unverified. |
+| `protocol` | `max_plus`, `zentri`, or `unknown`; mapping selection is best effort, not a compatibility guarantee. |
+
+Unknown includes unsupported models, unreadable/invalid status, locked status
+6 and status 19. MAX/Plus status 0 is reported as observed disconnected and
+1, 2, 3, 4, 5, 8, 10, 11, 12, 13 and 18 as observed connected; Zentri 0 is
+observed disconnected and 1–4 connected. Even these classifications are not
+reliable enough to authorize a connection. Model changes, firmware differences,
+sampling gaps, status debouncing, missing data, restart and delivery delay all
+matter. A reboot, BLE interruption, failed poll, MQTT interruption or consumer
+restart must invalidate any authorization whose continuity is uncertain.
+Even without such an interruption, a quick replug can occur between samples.
+Consumers must reject stale, retained, duplicate and out-of-order data, check
+the boot ID, sequence and their own receive-time freshness, and fail closed.
+New boot IDs, link epochs or `usid` values do not prove a new physical session
+and cannot rule out an unseen new one.
+
+The existing `<base>/response/charging` is non-retained, uncorrelated and may
+be lost. `requested`/`stop-pending` means intent retained, `submitted`/
+`stopping` means submission, not physical completion; `observed-stopped` means
+settled samples, not proof a delayed start cannot still execute. Unresolved,
+failed and recovery-required states require intervention. Zero power, an ACK,
+a skip or a missing response does not prove a queued session was canceled.
+
+## M3-F01 and enforcement blockers
+
+An admitted STOP cancels older queued positive commands even before current
+flows, but cannot recall a committed BLE operation. The existing fresh-state
+guard permits a stop when `st` is 1 or 2 or power is at least 0.5 kW; it does
+not establish safe cancellation in zero-power schedule, Power Boost, solar or
+other queue states. Do not expand that predicate or retry toggles without
+charger-specific evidence. `w_cha` has been observed to toggle in some states.
+The resume/STOP recovery latch is RAM-only and is lost on gateway reboot.
+
+The gateway's control owner is advisory. Native schedules, external manual
+commands, vehicle demand or charger autonomy may start charging without this
+controller. A live, proven plug identity and a verified charger-side inhibit
+or independent enforcement mechanism are still required for guaranteed
+connection-scoped physical authorization. Do not automatically unlock the
+charger. Maintain explicit manual Wallbox fallback and Power Boost.
+
+## Supervised physical commissioning — not yet performed
+
+Do not flash, deploy or run these tests autonomously. A qualified operator must
+be present at the charger, with a known manual emergency stop, safe access to
+the Wallbox app and an independent power/current observation. Record charger
+model and firmware, gateway revision, vehicle, timezone, Power Boost, native
+schedules, Eco-Smart and lock settings. Disable competing automations only
+after recording their settings; keep Power Boost and electrical protections
+enabled. Capture timestamped raw `r_dat`, `r_sta`, `r_lse`, v1 observations,
+command payloads and responses, physical cable state and measured power.
+Each step starts from a verified stable state; stop immediately on unexpected
+energization, command error, missing telemetry or unsafe current.
+
+1. **Identity and locked ambiguity.** With no commands pending, sample
+   unplugged and plugged states, then lock/unlock each manually and sample
+   again. Record `st`, `charger_status`, `usid`, power and cable state, including
+   both locked-with-car and locked-without-car. Repeat plug cycles with the same
+   and a second vehicle, including a replug within one poll interval. Expected:
+   unknown is acceptable for ambiguous states; any changed or reused `usid`,
+   missed edge or mixed status sample rules out treating it as a proven epoch.
+2. **Autonomous and complete/re-demand.** Starting unplugged and disarmed,
+   plug in without an external START and observe for at least two status polls
+   and the configured charger delay. Repeat with a controlled native schedule
+   window and, where available, solar/Power Boost queues. Reach Charge Complete,
+   then request vehicle conditioning or other renewed demand without unplugging;
+   separately unplug/replug after completion. Record all transitions and power.
+   An unexpected start demonstrates lack of enforcement, not a passing test.
+3. **Pending cancellation.** In separate controlled trials reach Waiting for
+   Car, Waiting for Schedule, Power Boost queued and each physically available
+   queue. Send one ordinary non-retained STOP, capture admission and preflight,
+   exact `w_cha` write or skip, response and power; then observe through the
+   queue approval or schedule window. Timeout after the tested window plus two
+   status polls, or stop immediately on unexpected power. Do not send a second
+   toggle to force a result. A skip, ACK, zero power or timeout without proving
+   that delayed demand is canceled is **unconfirmed**, not success.
+4. **Races and gaps.** With an approved instrumented test build, separately
+   position STOP before dispatch, during fresh preflight, immediately after
+   positive dispatch commitment and after a lost acknowledgment. Exercise BLE,
+   MQTT and gateway interruptions separately, including unplug/replug while
+   each is unavailable and a gateway reboot with pending intent. Verify no
+   old queued positive is replayed, unknown is surfaced after reconnect, and
+   ambiguity never restores authorization; observe independently for delayed
+   charger actions. A gateway reboot loses the RAM guard and requires explicit
+   operator reconciliation. MQTT QoS 0 means missing evidence fails the test.
+5. **Command semantics.** Only with separate operator approval, test a single
+   model-specific `w_cha` and `s_cmode {"mode":0}` in each attainable state,
+   including 2, 3, 5, 6, 8, 10, 12, 18 and 19. Capture raw preflight and
+   post-command responses and independently observe power and policy for the
+   actual queue/window. Reject or ambiguity is not evidence that another state
+   is safe. Confirm any candidate inhibit separately for autonomous replug,
+   reboot, manual app access and restoration.
+
+For every trial, the failure criterion is unexpected power, a missing/invalid
+sample or acknowledgment, an uncontrolled competing controller, or a claim of
+success without independent observation. On failure: stop the trial, use the
+approved manual Wallbox or electrical isolation procedure, prevent further
+automated STARTs, preserve logs, and restore the original schedule/lock/Eco
+settings only after the operator confirms safety. For a delayed or ambiguous
+gateway command follow the deliberate recovery procedure in the README; never
+reboot merely to bypass the latch.
+
+## Compatibility, deployment and rollback
+
+Existing MQTT topics and commands are unchanged. This additive contract can be
+deployed before a compatible consumer, but it does not enable physical
+authorization; the HA consumer must remain fail closed until the hardware
+blockers are resolved. Firmware and HA changes require separate operator
+review and deployment; no automatic deployment is part of this work. To roll
+back, first disable the consumer and use manual Wallbox operation, then restore
+the previous gateway firmware using the operator's approved procedure. Do not
+assume rollback or reboot cancels a charger-side pending operation.
