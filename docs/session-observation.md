@@ -112,9 +112,16 @@ This firmware does not add lock control or treat that assumption as evidence.
 The MQTT current command admits a valid current regardless of reported lock
 state and queues the `w_mxI` BLE write, but is fire-and-forget: queue admission
 and charger response are not published as confirmation. A fresh `r_dat.r.cur`
-readback is needed to verify the requested limit. The charger accepting and
-reporting a current change while locked has not been physically verified; a
-missing or mismatched readback must not be bypassed.
+readback is mandatory to verify the requested limit before unlock; a missing
+or mismatched readback must not be bypassed. Two supervised tests using the
+existing production gateway and local MQTT integration physically verified
+current adjustment while locked: with the vehicle disconnected the limit
+changed from 10 A to 8 A, and with the vehicle connected it changed from 8 A
+to 10 A. Each change was independently confirmed by a fresh `r_dat.cur`
+observation. Both tests retained `st=6`, `s=0` and zero charging power. This
+verifies those adjustments on the tested setup only; it does not change the
+fire-and-forget command contract or establish charging safety, lock
+enforcement, or behavior on other chargers and firmware.
 
 The existing `<base>/response/charging` is non-retained, uncorrelated and may
 be lost. `requested`/`stop-pending` means intent retained, `submitted`/
