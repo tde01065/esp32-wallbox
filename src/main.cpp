@@ -41,6 +41,33 @@ static uint32_t lastGatewayPublish = 0;
 static String lastStatus, lastRealtime;  // kept around for webServer.updateCache contract
 static uint32_t _lastSeqStatus = 0, _lastSeqRealtime = 0, _lastSeqMeter = 0;
 static uint32_t _lastSeqSettings = 0, _lastSeqNotifications = 0, _lastSeqLse = 0;
+static bool sessionMqttConnected = false;
+static uint64_t sessionPublishedSequence = 0;
+static char sessionBootId[33] = {};
+
+static void publishSessionObservation() {
+    const bool connected = wallboxMQTT.isConnected();
+    if (!connected) {
+        sessionMqttConnected = false;
+        return;
+    }
+    if (!sessionBootId[0]) {
+        snprintf(sessionBootId, sizeof(sessionBootId), "%08lx%08lx%08lx%08lx",
+                 (unsigned long)esp_random(), (unsigned long)esp_random(),
+                 (unsigned long)esp_random(), (unsigned long)esp_random());
+    }
+    wb_session_observation::Snapshot s;
+    if (!sessionMqttConnected) {
+        if (!wallboxBLE.invalidateSessionObservation(s)) return;
+        if (!wallboxMQTT.publishSessionObservation(
+                wb_session_observation::serialize(s, sessionBootId))) return;
+        sessionMqttConnected = true;
+        sessionPublishedSequence = s.sequence;
+    }
+    if (wallboxBLE.copySessionObservation(s) && s.sequence > sessionPublishedSequence &&
+        wallboxMQTT.publishSessionObservation(wb_session_observation::serialize(s, sessionBootId)))
+        sessionPublishedSequence = s.sequence;
+}
 
 static void publishGatewayInfo();  // forward decl — defined below
 
@@ -585,6 +612,7 @@ void loop() {
     const bool netConfigured = configMgr.hasWiFi();
 #endif
     if (!netConfigured || !wb_net::isConnected() || g_bootWifiFailedAP) {
+        sessionMqttConnected = false;
         // Boot-fail AP fallback (#182). Two exits, both bounded by the retry
         // budget so nothing loops forever:
         if (g_bootWifiFailedAP && _apFailRetries < kApFailMaxRetries) {
@@ -621,6 +649,7 @@ void loop() {
 
     // Run MQTT loop
     wallboxMQTT.loop();
+    publishSessionObservation();
     // Tell the BLE task whether to queue responses for MQTT publish. When MQTT is
     // disabled / no broker (HACS-integration-only), this stays false so the BLE
     // task never fills the pending-pub ring with drops on every poll (#25).

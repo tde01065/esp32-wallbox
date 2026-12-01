@@ -399,6 +399,11 @@ Optional username/password authentication (Config → Web Security):
 
 ### Command Topics
 
+The optional M3 diagnostic observation contract, its limitations and the
+supervised hardware commissioning plan are documented in
+[`docs/session-observation.md`](docs/session-observation.md). It does not
+provide a physical session identity or enforce authorization.
+
 | Topic | Payload | Action |
 |-------|---------|--------|
 | `wallbox/cmd/charging` | `start` / `stop` | Start/stop charging |

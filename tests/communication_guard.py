@@ -41,6 +41,16 @@ class TestCommunicationGuard(unittest.TestCase):
             ["-Wno-error=deprecated-declarations"],
         )
 
+    def test_session_observation(self):
+        configured = os.environ.get("ARDUINOJSON_INCLUDE")
+        headers = ([Path(configured)] if configured else
+                   sorted((ROOT / ".pio" / "libdeps").glob("*/ArduinoJson/src")))
+        self.assertTrue(headers, "Existing ArduinoJson dependency required")
+        self.compile_run(
+            ["src/wb_session_observation.cpp", "tests/native/session_observation_main.cpp"],
+            [ROOT / "tests/native", ROOT / "include", headers[0]],
+        )
+
     def test_real_pubsubclient_retained_commands_and_reconnect(self):
         libraries = sorted((ROOT / ".pio" / "libdeps").glob("*/PubSubClient/src"))
         self.assertTrue(libraries, "Existing PubSubClient dependency required")
