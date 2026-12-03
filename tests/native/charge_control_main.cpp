@@ -26,6 +26,31 @@ void startResume(WallboxBLE& ble, const char* result = ack, const char* prefligh
     assert(ble.expected.empty());
 }
 
+// Power reported below the 0.5 kW charging threshold but not yet zero.
+const char* decaying = "{\"r\":{\"st\":4,\"cp\":0.3}}";
+
+void localResumeAccepted(WallboxBLE& ble) {
+    // An explicit locked START is planned as s_cmode {"mode":0}.
+    assert(ble.enqueueRequest("s_cmode", "{\"mode\":0}"));
+    ble.expect("r_dat", "null", paused);
+    ble.expect("s_cmode", "{\"mode\":0}", ack);
+    assert(has(ble.drain(), "\"accepted\""));
+    assert(ble._resumeGuard.state() == State::Pending);
+    assert(ble.expected.empty());
+}
+
+void verifiedLockedStart(WallboxBLE& ble) {
+    // Policy and status readings arrive on independent polls.
+    localResumeAccepted(ble);
+    ble._observeResumePolicy(automatic);
+    ble._observeResume(paused);
+    ble._observeResumePolicy(automatic);
+    assert(ble._resumeGuard.state() == State::PolicyWaiting);
+    ble._observeResume(waiting);
+    ble._observeResume(charging);  // Physical verification: power above 0.5 kW.
+    assert(ble._resumeGuard.state() == State::Charging);
+}
+
 void recover(WallboxBLE& ble, const char* status = paused) {
     assert(ble.enqueueRequest("gw_reconcile", "\"confirmed\""));
     ble.expect("r_dat", "null", status);
@@ -879,6 +904,216 @@ int runChargeScenario(const std::string& scenario) {
         nativeNow += wb_resume_guard::Guard::kUnresolvedMs;
         ble._resumeGuard.tick(nativeNow);
         assert(ble._resumeGuard.state() == State::Unresolved);
+    } else if (scenario == "m3-f09-verified-external-stop") {
+        // Commissioned 2026-12-02 (gateway e328961, WB1041051 fw 6.14.7,
+        // Power Boost on, locked): START 23 verified by power, STOP via the
+        // official app, paused 4/4 at zero power, then START 24 was refused
+        // until cmd/recover_resume. Status, power and policy arrive on
+        // independent polls, so cover each order of the override reading.
+        wallboxBLE.paused = true;  // Locked: the planner sends s_cmode.
+        const auto p = wb_cmd::buildCommand("start", "", "", "", "");
+        assert(p.met == "s_cmode" && p.par == "{\"mode\":0}");
+        for (int settledBeforeOverride : {2, 0, 1}) {
+            WallboxBLE b;
+            verifiedLockedStart(b);
+            b._observeResume(decaying);  // Power still decaying: not settled.
+            assert(b._resumeGuard.state() == State::Charging);
+            for (int i = 0; i < settledBeforeOverride; ++i) b._observeResume(paused);
+            b._observeResumePolicy(overridden);  // App STOP leaves control_mode=1.
+            for (int i = settledBeforeOverride; i < 2; ++i) b._observeResume(paused);
+            assert(b._resumeGuard.state() == State::Idle);
+            assert(!b._resumeGuard.blocksStart() && !b._resumeGuard.recoveryRequired());
+            assert(b.wire.size() == 2);  // Nothing was sent automatically.
+            nativeNow += 6 * 60 * 60 * 1000;
+            b._resumeGuard.tick(nativeNow);
+            b._observeResume(paused);
+            assert(b._resumeGuard.state() == State::Idle && b.wire.size() == 2);
+            // START 24: explicit, still locked, same session; no unlock needed.
+            localResumeAccepted(b);
+            assert(b.wire.size() == 4);
+            // STOP 27 / START 28 / STOP 29: existing local cycles still work.
+            for (int cycle = 0; cycle < 2; ++cycle) {
+                nativeNow += 5 * 60 * 1000;  // Requests 26-29 were minutes apart.
+                b._observeResumePolicy(automatic);
+                b._observeResumePolicy(automatic);
+                b._observeResume(charging);
+                assert(b._resumeGuard.state() == State::Charging);
+                assert(b.enqueueRequest("w_cha", "2"));
+                b.expect("r_dat", "null", charging);
+                b.expect("w_cha", "2", ack);
+                b.drain();
+                assert(b._resumeGuard.state() == State::Stopping);
+                b._observeResume(paused);
+                b._observeResume(paused);
+                assert(b._resumeGuard.state() == State::Idle);
+                if (cycle == 0) localResumeAccepted(b);
+            }
+            assert(b.expected.empty());
+        }
+    } else if (scenario == "m3-f09-unsettled-stop") {
+        // Verified charging, external STOP, but stopped-state evidence never
+        // settles before the override reading: positive admission stays blocked.
+        verifiedLockedStart(ble);
+        ble._observeResume(decaying);
+        ble._observeResume(waiting);
+        ble._observeResumePolicy(overridden);
+        ble._observeResume(decaying);
+        assert(ble._resumeGuard.state() == State::Charging);
+        assert(ble.enqueueRequest("s_cmode", "{\"mode\":0}"));
+        assert(has(ble.drain(), "interlocked"));
+        assert(ble.wire.size() == 2);
+        // Settled, then a later unsettled or unreadable sample before the
+        // override: the override alone cannot resolve it; fresh settled
+        // samples must follow.
+        for (const char* unsettled : {waiting, decaying, "{}"}) {
+            WallboxBLE b;
+            verifiedLockedStart(b);
+            b._observeResume(paused);
+            b._observeResume(paused);
+            assert(b._resumeGuard.state() == State::PolicyWaiting);
+            b._observeResume(unsettled);
+            b._observeResumePolicy(overridden);
+            assert(b._resumeGuard.state() == State::PolicyWaiting);
+            assert(has(b._resumeGuard.reply(), "\"policy\":\"unconfirmed\""));
+            assert(b.enqueueRequest("s_cmode", "{\"mode\":0}"));
+            assert(has(b.drain(), "interlocked"));
+            nativeNow += 6 * 60 * 60 * 1000;  // Time alone never resolves it.
+            b._resumeGuard.tick(nativeNow);
+            assert(b._resumeGuard.state() == State::PolicyWaiting);
+            b._observeResume(paused);
+            assert(b._resumeGuard.state() == State::PolicyWaiting);
+            b._observeResume(paused);
+            assert(b._resumeGuard.state() == State::Idle);
+            assert(b.wire.size() == 2);
+        }
+        // Policy (Power Boost/solar) pausing a verified session under
+        // control_mode=0 keeps the existing wait; only an override resolves it.
+        WallboxBLE policy;
+        verifiedLockedStart(policy);
+        policy._observeResume(paused);
+        policy._observeResume(paused);
+        policy._observeResumePolicy(automatic);
+        policy._observeResume(paused);
+        assert(policy._resumeGuard.state() == State::PolicyWaiting);
+        assert(policy.enqueueRequest("w_cha", "1"));
+        assert(has(policy.drain(), "interlocked"));
+    } else if (scenario == "m3-f09-unverified-start") {
+        // START dispatched, policy confirmed, never physically verified:
+        // settled/duplicate/stale observations keep the unresolved protection.
+        ble._observeResume(charging);  // Before the START: not its evidence.
+        startResume(ble);
+        ble._observeResumePolicy(automatic);
+        ble._observeResumePolicy(automatic);
+        assert(ble._resumeGuard.state() == State::PolicyWaiting);
+        for (const char* status : {paused, paused, waiting, decaying, paused, paused, "{}"}) {
+            ble._observeResume(status);
+            ble._observeResumePolicy(automatic);
+            assert(ble._resumeGuard.state() == State::PolicyWaiting);
+        }
+        ble._observeResumePolicy(overridden);
+        assert(ble._resumeGuard.state() == State::Unresolved);
+        for (int poll = 0; poll < 3; ++poll) ble._observeResume(paused);
+        nativeNow += 6 * 60 * 60 * 1000;
+        ble._resumeGuard.tick(nativeNow);
+        assert(ble._resumeGuard.state() == State::Unresolved);
+        assert(ble.enqueueRequest("s_cmode", "{\"mode\":0}"));
+        assert(has(ble.drain(), "interlocked"));
+        assert(ble.wire.size() == 2);
+        // Explicit operator recovery is still required and unchanged.
+        recover(ble);
+        ble._observeResume(paused);
+        assert(ble._resumeGuard.state() == State::Idle);
+        // A verified earlier lifecycle does not carry over to a later START.
+        WallboxBLE b;
+        verifiedLockedStart(b);
+        b._observeResume(paused);
+        b._observeResume(paused);
+        b._observeResumePolicy(overridden);
+        assert(b._resumeGuard.state() == State::Idle);
+        localResumeAccepted(b);
+        b._observeResumePolicy(automatic);
+        b._observeResumePolicy(automatic);
+        b._observeResume(paused);
+        b._observeResume(paused);
+        b._observeResumePolicy(overridden);
+        assert(b._resumeGuard.state() == State::Unresolved);
+        // Recovery is still rejected when the guard is not unresolved.
+        WallboxBLE idle;
+        verifiedLockedStart(idle);
+        idle._observeResume(paused);
+        idle._observeResume(paused);
+        idle._observeResumePolicy(overridden);
+        assert(idle.enqueueRequest("gw_reconcile", "\"confirmed\""));
+        idle.expect("r_dat", "null", paused);
+        assert(has(idle.drain(), "reconciliation requires"));
+        assert(idle._resumeGuard.state() == State::Idle);
+    } else if (scenario == "m3-f09-disconnect-ambiguous-start") {
+        // BLE loss during an ambiguous START cannot resolve it on reconnect.
+        for (bool policyBeforeDisconnect : {true, false}) {
+            WallboxBLE b;
+            startResume(b);
+            if (policyBeforeDisconnect) {
+                b._observeResumePolicy(automatic);
+                b._observeResumePolicy(automatic);
+            }
+            b.connected = false;
+            b._invalidateChargeRequestsOnDisconnect();
+            assert(!b.enqueueRequest("s_cmode", "{\"mode\":0}"));
+            b._observeResume(paused);
+            b.connected = true;
+            b._chargeLinkInvalidated = false;
+            b._chargeReconnected();
+            b._observeResumePolicy(automatic);
+            b._observeResume(paused);
+            b._observeResumePolicy(automatic);
+            b._observeResume(paused);
+            assert(b._resumeGuard.state() == State::PolicyWaiting);
+            b._observeResumePolicy(overridden);
+            assert(b._resumeGuard.state() == State::Unresolved);
+            assert(b.enqueueRequest("s_cmode", "{\"mode\":0}"));
+            assert(has(b.drain(), "interlocked"));
+            assert(b.wire.size() == 2);
+        }
+    } else if (scenario == "m3-f09-stop-priority") {
+        // After resolution, STOP still wins over a queued positive command.
+        verifiedLockedStart(ble);
+        ble._observeResume(paused);
+        ble._observeResume(paused);
+        ble._observeResumePolicy(overridden);
+        assert(ble._resumeGuard.state() == State::Idle);
+        assert(ble.enqueueRequest("s_cmode", "{\"mode\":0}"));
+        assert(ble.enqueueRequest("w_cha", "2"));
+        ble.expect("r_dat", "null", paused);
+        assert(has(ble.drain(), "not-charging"));
+        assert(has(ble.drain(), "cancelled"));
+        assert(ble.wire.size() == 3);  // Only the STOP's fresh read.
+        // A STOP executed while waiting keeps its intent; a later override
+        // reading cannot discard it or re-admit positive commands.
+        WallboxBLE b;
+        verifiedLockedStart(b);
+        b._observeResume(paused);
+        b._observeResume(paused);
+        assert(b.enqueueRequest("w_cha", "2"));
+        b.expect("r_dat", "null", paused);
+        b.drain();
+        assert(b._resumeGuard.state() == State::StopPending);
+        b._observeResumePolicy(overridden);
+        assert(b._resumeGuard.state() == State::StopPending);
+        assert(b.enqueueRequest("s_cmode", "{\"mode\":0}"));
+        assert(has(b.drain(), "interlocked"));
+        // A STOP admitted before the override reading still runs first.
+        WallboxBLE c;
+        verifiedLockedStart(c);
+        c._observeResume(paused);
+        c._observeResume(paused);
+        assert(c.enqueueRequest("s_cmode", "{\"mode\":0}"));
+        assert(c.enqueueRequest("w_cha", "2"));
+        c._observeResumePolicy(overridden);
+        assert(c._resumeGuard.state() == State::Idle);
+        c.expect("r_dat", "null", paused);
+        assert(has(c.drain(), "not-charging"));
+        assert(has(c.drain(), "cancelled"));
+        assert(c.wire.size() == 3 && c.expected.empty());
     } else {
         return 2;
     }

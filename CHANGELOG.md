@@ -6,6 +6,16 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed (resume guard, ADR 0001 step 3, M3-F09)
+- **A START after an app STOP no longer needs `recover_resume`.** A locked
+  START that was physically verified and then stopped from the Wallbox app
+  settled into `policy-waiting`; the app's later `control_mode=1` turned it
+  into `unresolved` and blocked every further START. Once charging has been
+  observed for that START and two fresh zero-power paused/unplugged readings
+  follow, the override now returns the interlock to `idle`. A START that was
+  never verified still becomes `unresolved` and still needs explicit recovery.
+  Nothing is sent automatically.
+
 ### Changed (Power Boost, ADR 0001 step 2)
 - **`cmd/power_boost` is typed and verified.** It takes `read`, `enable` or
   `disable`, keeps the configured limit from a fresh `r_hsh`, writes `w_hsh`

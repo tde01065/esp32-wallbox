@@ -55,6 +55,7 @@ bool Guard::begin(uint32_t now, bool policyResume) {
     _acknowledged = false;
     _policyCleared = false;
     _policySamples = 0;
+    _chargingVerified = false;
     _state = State::Pending;
     return true;
 }
@@ -141,15 +142,20 @@ bool Guard::observe(const String& status, bool legacy) {
     }
     if (stopPending()) return !legacy && wb_stop_guard::sessionStarted(status);
     const State s = state();
-    if (s == State::Stopping || s == State::Charging) {
+    // After this START was physically verified, PolicyWaiting keeps counting
+    // settled samples so a later override reading can resolve it (M3-F09).
+    const bool verifiedWait = s == State::PolicyWaiting && _chargingVerified &&
+        !wb_stop_guard::sessionCharging(status);
+    if (s == State::Stopping || s == State::Charging || verifiedWait) {
         const int st = settledStatus(status, legacy);
         if (st >= 0) {
-            _settledSamples = st == _settledStatus ? _settledSamples + 1 : 1;
+            if (st != _settledStatus) _settledSamples = 0;
+            if (_settledSamples < 2) ++_settledSamples;
             _settledStatus = st;
             if (_settledSamples >= 2) {
                 _state = recoveryRequired() ? State::RecoveryRequired
-                    : s == State::Charging && _policyCleared ? State::PolicyWaiting : State::Idle;
-                _settledSamples = 0;
+                    : s != State::Stopping && _policyCleared ? State::PolicyWaiting : State::Idle;
+                if (_state != State::PolicyWaiting) _settledSamples = 0;
             }
         } else {
             _settledSamples = 0;
@@ -158,6 +164,8 @@ bool Guard::observe(const String& status, bool legacy) {
                s == State::PolicyWaiting) {
         if (wb_stop_guard::sessionCharging(status)) {
             if (!recoveryRequired()) _earlierStartUnresolved = false;
+            _chargingVerified = true;
+            _settledSamples = 0;
             _state = State::Charging;
         }
     }
@@ -180,7 +188,17 @@ bool Guard::observePolicy(const String& fresh) {
         // override can: do not claim the charger is still under policy.
         if (mode != 1 || !_policyCleared) return false;
         _policyCleared = false;
-        if (s == State::PolicyWaiting) _state = State::Unresolved;
+        if (s != State::PolicyWaiting) return true;
+        // An unverified START stays unresolved. A verified one that has since
+        // settled stopped is resolved: the policy is no longer holding it and
+        // the charger is not charging. Without that settled evidence, wait
+        // for fresh settled samples in observe(); time alone never resolves.
+        if (!_chargingVerified) {
+            _state = State::Unresolved;
+        } else if (_settledSamples >= 2) {
+            _state = State::Idle;
+            _settledSamples = 0;
+        }
         return true;
     }
     if (_policyCleared) return false;
@@ -241,8 +259,11 @@ const char* Guard::reply() const {
             : "{\"r\":null,\"status\":\"ok\",\"resume\":\"charging\","
               "\"policy\":\"unconfirmed\",\"charging\":\"confirmed\"}";
     case State::PolicyWaiting:
-        return "{\"r\":null,\"status\":\"ok\",\"resume\":\"policy-waiting\","
-               "\"policy\":\"confirmed\",\"charging\":\"pending\"}";
+        return _policyCleared
+            ? "{\"r\":null,\"status\":\"ok\",\"resume\":\"policy-waiting\","
+              "\"policy\":\"confirmed\",\"charging\":\"pending\"}"
+            : "{\"r\":null,\"status\":\"ok\",\"resume\":\"policy-waiting\","
+              "\"policy\":\"unconfirmed\",\"charging\":\"pending\"}";
     case State::Pending: return "{\"r\":null,\"status\":\"pending\",\"resume\":\"pending\"}";
     case State::StopPending:
         return recoveryRequired()

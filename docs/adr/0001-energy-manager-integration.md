@@ -149,6 +149,18 @@ simplified evidence and control contract.
 Step 2 is implemented as typed `cmd/power_boost` (`read`/`enable`/`disable`);
 the contract is in the README "Power Boost (DLM) control" section.
 
+Step 3 corrects M3-F09 (reproduced 2 December 2026 on gateway `e328961`,
+WB1041051 firmware 6.14.7, Power Boost on, locked). A verified locked START
+that was stopped from the Wallbox app settled into `policy-waiting`; the app
+STOP's later `control_mode=1` reading then turned it into `unresolved`, and
+the next START needed `recover_resume`. The guard now remembers whether
+charging was physically observed since the START was sent (reset by the next
+START). With that evidence and two consecutive settled zero-power readings,
+the override reading returns the interlock to `idle`; without it the existing
+`unresolved` protection applies unchanged. No timeout, automatic START or
+automatic recovery is added. Physical commissioning of the corrected path is
+still required (see the README "Starting from a manual/schedule override" section).
+
 ## Accepted limitations
 
 - The fallback cannot act while the ESP32 has failed.

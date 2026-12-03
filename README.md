@@ -555,8 +555,15 @@ can resolve it without charging. Command errors and lost acknowledgments
 remain `failed` until physical charging or explicit recovery establishes a
 safe outcome; policy samples alone cannot manufacture a missing acknowledgment.
 A previously confirmed policy is retained across missing reads, but a fresh
-explicit `control_mode=1` revokes that confirmation. No timer or policy reading
-automatically sends a fallback `w_cha`.
+explicit `control_mode=1` revokes that confirmation. If that resume was never
+physically verified (no fresh `r_dat` showing charging since it was sent), the
+revocation makes it `unresolved`. If it was verified and later stopped
+externally (for example from the Wallbox app), the revocation returns the
+interlock to `idle` once two consecutive fresh settled readings (`st=4` or
+`st=0` with `cp=0`) show it stopped, with no unsettled reading in between; until
+then it stays `policy-waiting` with `policy=unconfirmed`. A later explicit start
+is then admitted without `recover_resume` (M3-F09). No timer or policy reading
+automatically sends a fallback `w_cha` or a new start.
 
 Confirmed charging makes repeated Resume/ON idempotent even if the cached
 override flag is still set. A fresh actively charging session is never stopped
