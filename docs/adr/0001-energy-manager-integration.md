@@ -1,0 +1,172 @@
+# ADR 0001 — Energy Manager integration: simplified architecture
+
+**Status:** Accepted 2026-12-03. Supersedes the Gateway ↔ HA v2 architecture
+proposals and their G1/G2 implementation assignments (discussed during M3
+review, never committed to this repository). Those proposals are historical
+only; where they conflict with this ADR, this ADR applies.
+
+**Scope:** the integration between this gateway and the Home Assistant Energy
+Manager (EM). [`session-observation.md`](../session-observation.md) remains the
+reference for the existing v1 observation fields and M3 evidence.
+[`control-owner.md`](../control-owner.md) remains the advisory owner setting.
+The Power Boost BAPI protocol is in
+[`CHARGER_QUIRKS.md` §7](../CHARGER_QUIRKS.md#7-power-boost--dlm-r_hsh--w_hsh).
+
+## Context
+
+This is residential EV charging optimization, not a safety-critical
+distributed transaction system. The owner accepts occasional charging
+interruptions, unintended charging cost and manual recovery after unusual
+communication failures. The Wallbox and the electrical installation keep their
+own hardware protection; existing fuses are the final overcurrent protection.
+
+The earlier proposals added persistent boot generations, controller ownership
+acquisition, revocation generations and HA-side duplication of the gateway's
+command state machine. Their combined complexity across two repositories was
+disproportionate to the failures they addressed.
+
+On 2026-12-03 physical testing verified that DLM ("Power Boost") can be read,
+enabled and disabled over BLE on the tested charger (see CHARGER_QUIRKS §7).
+This makes a local Power Boost fallback a simple, sufficient safeguard for
+the main failure that matters: HA-managed load balancing silently stopping.
+
+## Decision
+
+### Responsibilities
+
+| Home Assistant (EM) | Gateway |
+|---|---|
+| Charging permission | BLE communication |
+| Schedules and economic optimization | Hardware-specific command execution |
+| Household load balancing | Existing command interlocks (stop guard, resume latch) |
+| Desired charging current | Physical command verification (fresh readback) |
+| User-facing controls and diagnostics | Command readiness |
+| | Power Boost configuration and local Power Boost fallback |
+
+HA does not duplicate the gateway's command execution state machine. HA sends
+intent; the gateway executes, verifies and reports.
+
+### Complexity budget
+
+Every new mechanism in either repository must state:
+
+1. the concrete failure it prevents;
+2. the practical consequence of that failure;
+3. why existing mechanisms are insufficient;
+4. why a simpler solution is insufficient;
+5. what existing complexity it removes.
+
+For rare ambiguous failures prefer a visible fault, suspended automation and
+manual recovery over automatic recovery. Total complexity across both
+repositories should decrease.
+
+### Minimal integration contract
+
+Uses the existing MQTT infrastructure and PubSubClient. Existing topics stay
+unchanged during migration.
+
+**Observation** — one envelope: the existing non-retained
+`<base>/session_observation`, extended additively. Consumers ignore unknown
+fields; `version` increments only if an existing field changes meaning.
+Retained/kept: `boot_id`, `link_epoch`, `sequence`, per-sample source
+`*_uptime_ms` timestamps, plug/`st`/`s`/lock state. Added:
+
+- configured current `r_dat.cur` and measured charger phase currents
+  `r_dat.L1`–`L3` (deci-A), with their `r_dat` sample time;
+- Power Boost `enabled` and configured `limit_a` from a fresh `r_hsh`, with
+  its own sample time;
+- gateway readiness (BLE linked, fresh samples, no latched fault, interlocks
+  clear).
+
+**Source mapping correction:** charger phase currents come from `r_dat`
+L1–L3. `r_dca` is the household/grid meter and must not be used as charger
+current. The earlier proposal had this inverted.
+
+**Commands** — typed MQTT commands with an optional client `id`, echoed in a
+simple result (`accepted`/`rejected`/`verified`/`failed` with reason). Results
+are best effort over QoS 0; HA confirms physical outcome from observations,
+not from the result alone.
+
+**Required safeguards** — simple duplicate rejection (`boot_id` + `sequence`;
+command `id` when present), receive-time freshness checks on each sample, and
+conservative startup/reconnect behaviour: after a gateway restart, BLE
+reconnect or MQTT reconnect the observation is unknown until fresh samples
+arrive, and HA suspends automation until then. If restart leaves fresh state
+too slow to obtain, a lightweight on-demand sample request may be added under
+the complexity budget; it is not part of this ADR.
+
+### Power Boost fallback (heartbeat watchdog)
+
+- EM publishes a periodic non-retained heartbeat only while it can actually
+  perform valid load balancing, including valid electrical inputs; HA process
+  availability alone is not enough.
+- The gateway tracks the last heartbeat on its local monotonic clock. MQTT
+  loss is heartbeat loss: once configured, the watchdog works without MQTT.
+- On expiry with Power Boost disabled, the gateway writes `w_hsh` with the
+  positive configured limit through the existing BLE queue and verifies with
+  a fresh `r_hsh`. Failure is visible in diagnostics and retried on the
+  existing poll schedule.
+- The gateway never disables Power Boost when heartbeats resume. Returning to
+  HA-managed load balancing is an explicit HA command, accepted only with a
+  fresh heartbeat, and verified by `r_hsh`.
+- A gateway restart never disables Power Boost.
+- The gateway does not implement its own load-balancing algorithm.
+
+### Deferred mechanisms
+
+Not introduced unless a concrete remaining failure demonstrates need:
+
+| Mechanism | Why deferred |
+|---|---|
+| Persistent boot generation | Random `boot_id` already distinguishes boots. |
+| Controller ownership acquisition | Single EM consumer; `control_owner` is sufficient. |
+| Revocation generations | Restart/reconnect → unknown → suspend covers the case. |
+| Extensive command history | Correlated result + observation is enough to diagnose. |
+| Exactly-once execution | Duplicate rejection + verified readback; manual recovery for the rest. |
+| New HA custom integration | Existing MQTT packages suffice. |
+| General distributed control protocol | Out of proportion to a single charger. |
+
+## Implementation sequence
+
+Small, independently reviewable changes:
+
+1. Document the verified Power Boost protocol; supersede earlier proposals
+   (this ADR).
+2. Gateway: typed local Power Boost control with fresh `r_hsh` readback.
+3. Gateway: correct M3-F09 resume-guard behaviour after an externally stopped,
+   previously verified charging session.
+4. Gateway: simplified observation and readiness contract.
+5. HA: complete M3-F08 and M3-F10.
+6. Integrated charging commissioning with Power Boost enabled.
+7. Gateway + HA: Power Boost heartbeat watchdog, then commission it.
+8. Only then consider commissioning HA-managed load balancing with Power
+   Boost disabled.
+
+M3-F07 stays merged. HA PR #65 stays blocked until steps 2–4 provide the
+simplified evidence and control contract.
+
+Inputs for step 2 (not blockers): the gateway reads `r_hsh` only at BLE
+(re)connect, uses `-1` as its "unknown" sentinel in a signed field, the web
+dashboard hides negative values, and `<base>/cmd/power_boost` forwards the raw
+payload to `w_hsh` unvalidated. Step 2 replaces these with a typed,
+validated command that takes the limit from a fresh read.
+
+## Accepted limitations
+
+- The fallback cannot act while the ESP32 has failed.
+- BLE loss delays any configuration change until the link returns.
+- Physical effectiveness of re-enabled DLM under load is not yet commissioned.
+- Verified `r_hsh`/`w_hsh` semantics apply only to the tested charger and
+  firmware.
+- Unusual communication failures may need manual recovery; that is accepted.
+- The fallback is not a guarantee against every failure. Existing fuses remain
+  the final overcurrent protection.
+
+## Remaining physical commissioning
+
+- DLM actually limits charging current under household load after
+  re-enabling (steps 6 and 7).
+- Watchdog expiry restores and verifies Power Boost with MQTT down, with HA
+  down, and with EM inputs invalid (step 7).
+- Gateway restart and BLE reconnect leave Power Boost state unchanged (step 7).
+- HA-managed balancing with Power Boost disabled (step 8, separate approval).
