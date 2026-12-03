@@ -8,6 +8,7 @@
 #include <freertos/queue.h>
 #include <memory>  // shared_ptr for BAPI response drain (task #104 phase 3)
 #include "bapi.h"
+#include "wb_power_boost.h"
 #include "wb_resume_guard.h"
 #include "wb_session_observation.h"
 
@@ -282,10 +283,12 @@ public:
     // -1 = not yet read / unsupported.
     int32_t chargerSessionCount() const { return _chgSessionCount; }
 
-    // Power Boost current limit (r_hsh) — the household-meter-tied
-    // dynamic current cap. Returns the configured value as an integer
-    // (amps on observed chargers). -1 = not yet read / unsupported.
-    int32_t chargerPowerBoost() const { return _chgPowerBoost; }
+    // Power Boost (DLM) configuration from the latest r_hsh read. Unknown
+    // unless BLE is connected and the read was made on this connection.
+    // Read at each (re)connect and by typed requests (wb_power_boost.h).
+    wb_power_boost::Sample powerBoost();
+    // chg_power_boost / _state / _age_ms fields for the gateway status JSON.
+    String powerBoostStatusFields();
 
     // Discrete lock status (r_lck) — 0 = unlocked, 1 = locked, -1 = unread.
     // Same data as r_sta.lock_status but exposed as a dedicated read
@@ -366,6 +369,9 @@ private:
     void _retainUnsentStop();
     void _observeResume(const String& status);
     void _observeResumePolicy(const String& fresh);
+    String _executePowerBoostRequest(const BleReq& req);
+    wb_power_boost::Sample _readPowerBoost();
+    void _storePowerBoost(const wb_power_boost::Sample& sample);
     void _reportResumeState(bool force = false);
     wb_resume_guard::Guard _resumeGuard;
     wb_resume_guard::Guard::State _reportedResumeState = wb_resume_guard::Guard::State::Idle;
@@ -641,7 +647,8 @@ private:
     String _chgAppFw;     // fw_v_.s — charger application FW (e.g. "6.11.16")
     String _chgProject;   // fw_v_.p — project name (e.g. "prj15-pulsar-max")
     int32_t _chgSessionCount = -1;  // r_ses.size — lifetime session counter
-    int32_t _chgPowerBoost   = -1;  // r_hsh — household-meter current cap
+    wb_power_boost::Sample _powerBoostSample;  // under _cacheMutex
+    std::atomic<uint32_t> _bleLinkSerial{0};   // +1 per authenticated connection
     int32_t _chgLockState    = -1;  // r_lck — 0=unlocked, 1=locked
     int32_t _maxAvailCurrent = -1;  // r_dat.max_available_current — HW ceiling (#39)
     String  _chgNetSsid;

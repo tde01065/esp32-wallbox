@@ -2,7 +2,7 @@
 
 ## Offline communication regression tests
 
-`python -m unittest tests.stop_guard tests.communication_guard -v` runs every
+`python -m unittest tests.stop_guard tests.communication_guard tests.power_boost -v` runs every
 native suite without a broker, gateway or charger. The communication tests
 compile production `bapi.cpp` and `wb_mqtt_transport.h`, using the existing
 ArduinoJson and PubSubClient dependencies and minimal host Arduino/socket shims.

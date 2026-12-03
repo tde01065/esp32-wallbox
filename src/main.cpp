@@ -286,7 +286,7 @@ static void publishGatewayInfo() {
         json += sc >= 0 ? (",\"chg_sessions\":" + String((int)sc))
                         : ",\"chg_sessions\":null";
     }
-    json += ",\"chg_power_boost\":" + String((int)wallboxBLE.chargerPowerBoost());
+    json += wallboxBLE.powerBoostStatusFields();
     json += ",\"chg_lock_state\":" + String((int)wallboxBLE.chargerLockState());
     json += ",\"chg_net_ssid\":\"" + wb_jsonEsc(wallboxBLE.chargerNetworkSsid()) + "\"";
     json += ",\"chg_net_ip\":\"" + wb_jsonEsc(wallboxBLE.chargerNetworkIp()) + "\"";

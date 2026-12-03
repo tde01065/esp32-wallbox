@@ -6,6 +6,18 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed (Power Boost, ADR 0001 step 2)
+- **`cmd/power_boost` is typed and verified.** It takes `read`, `enable` or
+  `disable`, keeps the configured limit from a fresh `r_hsh`, writes `w_hsh`
+  only when needed, and checks the result with a fresh readback. The result is
+  published on `response/power_boost`. Numeric payloads are no longer forwarded
+  to `w_hsh` (raw `bapi` is unchanged).
+- **`chg_power_boost` is the configured limit or `null`**, no longer the signed
+  raw value with `-1` for unknown. New `chg_power_boost_state`
+  (`enabled`/`disabled`/`unknown`) and `chg_power_boost_age_ms` fields, and a
+  new HA "Power Boost" sensor. Unknown while BLE is down or until the current
+  connection's read succeeds.
+
 ### Fixed (charge control on a Pulsar MAX, measured 27-28 Oct)
 - **Starts and stops can no longer toggle the session.** On a Pulsar MAX a stop
   sent to a paused session restarts it, and a start sent while it's waiting for

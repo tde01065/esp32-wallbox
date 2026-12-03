@@ -146,11 +146,8 @@ Small, independently reviewable changes:
 M3-F07 stays merged. HA PR #65 stays blocked until steps 2–4 provide the
 simplified evidence and control contract.
 
-Inputs for step 2 (not blockers): the gateway reads `r_hsh` only at BLE
-(re)connect, uses `-1` as its "unknown" sentinel in a signed field, the web
-dashboard hides negative values, and `<base>/cmd/power_boost` forwards the raw
-payload to `w_hsh` unvalidated. Step 2 replaces these with a typed,
-validated command that takes the limit from a fresh read.
+Step 2 is implemented as typed `cmd/power_boost` (`read`/`enable`/`disable`);
+the contract is in the README "Power Boost (DLM) control" section.
 
 ## Accepted limitations
 

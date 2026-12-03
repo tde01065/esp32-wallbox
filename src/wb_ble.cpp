@@ -278,7 +278,10 @@ void WallboxBLE::loop() {
                 uint32_t to = req.bapiTimeoutMs ? req.bapiTimeoutMs : 5000;
                 String resp;
                 const wb_stop_guard::Kind kind = wb_stop_guard::kindOf(req.met, req.par);
-                if (kind != wb_stop_guard::Kind::None ||
+                const bool powerBoostReq = strcmp(req.met, wb_power_boost::kQueueMethod) == 0;
+                if (powerBoostReq) {
+                    resp = _executePowerBoostRequest(req);
+                } else if (kind != wb_stop_guard::Kind::None ||
                     wb_resume_guard::isResumeCommand(req.met, req.par) ||
                     strcmp(req.met, "gw_reconcile") == 0) {
                     resp = _executeChargeRequest(req, to);
@@ -318,7 +321,7 @@ void WallboxBLE::loop() {
                 // + sustained pressure. The response is still returned via the
                 // wake path (doWake) and cached, so nothing is lost. (#25)
                 if (doMqtt && _mqttPubEnabled && sharedResp && sharedResp->length()) {
-                    _enqueueMqttPub(String(req.met), sharedResp);
+                    _enqueueMqttPub(String(powerBoostReq ? "power_boost" : req.met), sharedResp);
                 }
             }
         }
@@ -785,6 +788,7 @@ void WallboxBLE::_connect() {
 
     // Authenticate if needed (Plus skips read_pin; MAX does the PIN dance)
     if (_authenticate()) {
+        ++_bleLinkSerial;   // Power Boost samples from earlier links stop being current
         _state = State::CONNECTED;
         _chargeLinkInvalidated = false;
         _chargeReconnected();
@@ -926,18 +930,10 @@ void WallboxBLE::_connect() {
             }
         }
 
-        // Power Boost limit (r_hsh) — household-meter-tied current cap.
-        // Per jagheterfredrik/wallbox-ble: GET_POWER_BOOST = "r_hsh".
-        // Observed return on MAX: plain integer (e.g. 63). Refreshed
-        // each (re)connect — config changes are rare.
-        String hshResp = _sendCommandDirect(bapi::MET_GET_POWER_BOOST, "null", 2000);
-        if (!hshResp.isEmpty()) {
-            JsonDocument d;
-            if (deserializeJson(d, hshResp) == DeserializationError::Ok && d["r"].is<int>()) {
-                _chgPowerBoost = d["r"].as<int32_t>();
-                Log.printf("[BLE] Power Boost: %d\n", (int)_chgPowerBoost);
-            }
-        }
+        // Power Boost (r_hsh): fresh state for this connection. Signed on
+        // the verified charger: +limit enabled, -limit disabled
+        // (docs/CHARGER_QUIRKS.md §7). A failed read leaves it unknown.
+        _readPowerBoost();
 
         // Discrete lock state (r_lck). Same fact as r_sta.lock_status
         // but as its own field, which lets HA wire a dedicated lock
