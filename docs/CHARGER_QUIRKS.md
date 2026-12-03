@@ -52,7 +52,7 @@ untested/scaffold**; **Zentri / original Pulsar = single-source (gambys #12)**.
 | Session energy | `r_dat.en` | **÷100** (centi-kWh) | `Δen×10 = Wh` |
 | Grid / green energy | `r_dat.grid` / `r_dat.gen` | ÷100 | but `gen` is a FLAG on MAX/Plus, not energy |
 | V2H discharge | `r_dat.den` | **÷1000 (fw)** vs **÷100 (integration)** | ⚠ 10× MISMATCH — bug |
-| Phase currents | `r_dat.L1/L2/L3`, `r_dca.c1/c2/c3` | ÷10 (deci-A) | |
+| Phase currents | `r_dat.L1/L2/L3` (charger), `r_dca.c1/c2/c3` (household/grid meter) | ÷10 (deci-A) | not interchangeable: only `r_dat` is charger current |
 | Meter lifetime | `r_dca.e` | ÷1000 (Wh) | |
 | **Session-history** energy | `r_ses`/`r_log.en` | **÷1000 (Wh)** | same key `en`, **10× different** from r_dat.en |
 | Charge-log burst | firmware `wh` | ÷1000 (Wh) | matches r_ses |
@@ -129,3 +129,34 @@ untested/scaffold**; **Zentri / original Pulsar = single-source (gambys #12)**.
     then writes are silently rejected (`wb_ble.cpp:1035-1055`).
 18. **MAX↔Plus auto-adopt persists NVS from the BLE core-1 task**
     (`configMgr.save()` at `wb_ble.cpp:528`) — confirm concurrency safety.
+
+## 7. Power Boost / DLM (`r_hsh` / `w_hsh`)
+
+Verified 2026-12-03 on **one** setup only: Pulsar MAX Pro WB1041051, charger
+firmware 6.14.7, gateway `v3.2.23-51-ge328961`
+(`e32896111e717d6dcf9ac9092f77c8f97ed3805c`). Do not generalize to other
+hardware or firmware without evidence.
+
+| Method | Value | Meaning |
+|---|---|---|
+| `r_hsh` | `16` | DLM enabled, 16 A limit |
+| `r_hsh` | `-16` | DLM disabled, 16 A configured limit |
+| `w_hsh` | `16` | enable DLM |
+| `w_hsh` | `-16` | disable DLM |
+
+The sign is the enable flag and the magnitude the configured limit. Both
+writes returned `r:0`; each was confirmed by a later `r_hsh` read and in the
+Wallbox app. Raw MQTT path `wallbox/<device-id>/bapi`, e.g.
+`{"met":"r_hsh","par":null}`, `{"met":"w_hsh","par":16}`,
+`{"met":"w_hsh","par":-16}`.
+
+- Power Sharing (`g_psh`) is distinct from DLM activation: it stayed
+  `{"dyps":0,"mcpp":0,"minI":6,"nchg":1}` with DLM enabled and disabled.
+- `r_power_boost` returned error 1 ("No dispatch method found").
+- Not yet verified: that re-enabled DLM actually limits current under
+  charging load.
+
+The gateway currently reads `r_hsh` only at BLE (re)connect into
+`chg_power_boost` (`-1` = unknown), and `cmd/power_boost` forwards the raw
+payload to `w_hsh`. See [ADR 0001](adr/0001-energy-manager-integration.md)
+for the planned typed control and fallback.

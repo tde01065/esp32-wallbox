@@ -1,5 +1,8 @@
 # M3 session observation and commissioning
 
+Integration direction, responsibilities and the planned additive extension of
+this contract are in [ADR 0001](adr/0001-energy-manager-integration.md).
+
 This is diagnostic groundwork, not connection-scoped authorization or an
 energy-access interlock. It does not change commands, Power Boost, native
 schedules, or manual operation. A sampled plug indication cannot detect a
