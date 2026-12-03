@@ -9,7 +9,9 @@
 #include <memory>  // shared_ptr for BAPI response drain (task #104 phase 3)
 #include "bapi.h"
 #include "wb_power_boost.h"
+#include "wb_command_result.h"
 #include "wb_resume_guard.h"
+#include "wb_stop_guard.h"
 #include "wb_session_observation.h"
 
 // Wallbox BLE connection manager.
@@ -57,7 +59,8 @@ public:
                             const char* par = "null",
                             ReplyMode replyMode = ReplyMode::FIRE_AND_FORGET,
                             TaskHandle_t waiter = nullptr,
-                            uint32_t bapiTimeoutMs = 0);
+                            uint32_t bapiTimeoutMs = 0,
+                            const char* commandId = nullptr);
 
     // 2.7.0 step 3 — fetch a previously-enqueued request's response
     // by its assigned id. Returns true and fills `out` if the
@@ -183,6 +186,10 @@ public:
     bool startStopRedundant(bool wantStart);
     const char* chargingResumeState() const { return _resumeGuard.name(); }
     bool chargingResumeBlocked() const { return _resumeGuard.blocksStart(); }
+    // Correlated result for a cmd/charging request that carried an id
+    // (wb_command_result.h), stamped with the current observation position.
+    String commandResultJson(const char* commandId, const char* result, const char* reason);
+    void setSessionBootId(const char* bootId);
     bool copySessionObservation(wb_session_observation::Snapshot& out);
     bool invalidateSessionObservation(wb_session_observation::Snapshot& out);
     // plugReminderActive(): true when a charge is due within leadMinutes
@@ -353,6 +360,11 @@ public:
 private:
     struct BleReq;
     String _executeChargeRequest(const BleReq& req, uint32_t timeoutMs);
+    String _runChargeRequest(const BleReq& req, uint32_t timeoutMs);
+    const char* _positiveInterlock() const;
+    bool _recentlySent(wb_stop_guard::Kind kind) const;
+    wb_session_observation::CommandGate _commandGate();
+    void _reportCommandResult(const char* commandId, const String& reply, bool written);
     String _sendChargeGuarded(const char* par, uint32_t timeoutMs, bool deferred = false);
     String _resumeCharging(uint32_t timeoutMs);
     String _reconcileResume();
@@ -413,9 +425,10 @@ private:
     std::atomic<State> _state{State::DISCONNECTED};
     bool _pinRequired = false;
     uint32_t _lastStopSentMs = 0;  // millis() of the last w_cha stop put on the wire (wb_stop_guard)
-    uint32_t _lastStartSentMs = 0; // millis() of the last w_cha start put on the wire (wb_stop_guard)
+    // Atomic: advisory readiness also reads the start window off the BLE task.
+    std::atomic<uint32_t> _lastStartSentMs{0}; // millis() of the last w_cha start put on the wire (wb_stop_guard)
     bool _lastStopSentValid = false;
-    bool _lastStartSentValid = false;
+    std::atomic<bool> _lastStartSentValid{false};
     bool _isZentri = false;  // set in _connect() when TruConnect module detected (#12)
     bool _meterPresent = true;  // #129: false once r_dca reports error code 4 (no meter)
     // #175: Eco-Smart (solar/green) capability. Default false — treat as
@@ -497,8 +510,10 @@ private:
     SemaphoreHandle_t _cacheMutex = nullptr;
     wb_session_observation::Tracker _sessionObservation;
     void _observeSessionLink();
-    void _observeSessionStatus(const String& status);
+    void _observeSessionStatus(const String& status, uint64_t sampledAt);
     void _observeSessionLock(const String& realtime);
+    void _refreshSessionObservation();  // caller holds _cacheMutex
+    char _sessionBootId[33] = {};       // under _cacheMutex
     String   _cachedStatusJson, _cachedRealtimeJson, _cachedMeterJson;
     String   _cachedSettingsJson, _cachedNotificationsJson, _cachedLseJson;
     String   _gattTopology;   // captured at connect for the compat report
@@ -546,6 +561,7 @@ private:
         uint32_t  reqId;
         char      met[16];
         char      par[192];     // BAPI payloads are small; truncate-and-warn
+        char      commandId[wb_command_result::kMaxIdLength + 1];  // optional client id
         ReplyMode replyMode;
         TaskHandle_t waiter;    // xTaskNotify target, NULL if fire-and-forget
         uint64_t  enqueuedAt;   // monotonic milliseconds since boot

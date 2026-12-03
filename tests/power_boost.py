@@ -46,7 +46,9 @@ class TestPowerBoost(unittest.TestCase):
         ] + [str(ROOT / source) for source in (
             "src/wb_stop_guard.cpp", "src/wb_resume_guard.cpp", "src/wb_cmd.cpp",
             "src/wb_charge_control.cpp", "src/wb_power_boost.cpp",
-            "src/wb_power_boost_control.cpp", "tests/native/power_boost_main.cpp",
+            "src/wb_power_boost_control.cpp", "src/wb_session_observation.cpp",
+            "src/wb_session_control.cpp", "src/wb_command_result.cpp",
+            "tests/native/power_boost_main.cpp",
         )] + ["-o", str(cls.binary)]
         result = subprocess.run(command, capture_output=True, text=True, timeout=180)
         if result.returncode:

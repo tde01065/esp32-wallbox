@@ -688,6 +688,20 @@ void WallboxMQTT::_dispatchMessage(const String& t, const String& p) {
 
 void WallboxMQTT::_handleCommand(const char* subtopic, const char* payload) {
     String sub = subtopic;
+    // cmd/charging also accepts {"action":...,"id":...}; plain payloads are
+    // unchanged and produce no correlated result.
+    wb_command_result::Request typed;
+    if (sub == "charging" && wb_command_result::parseCharging(payload, typed)) {
+        if (typed.error) {
+            Log.printf("[CMD] charging request rejected: %s\n", typed.error);
+            publishResponse("charging",
+                wallboxBLE.commandResultJson(typed.id, "rejected", typed.error));
+            return;
+        }
+        payload = typed.action;
+        if (strcmp(typed.action, "resume") == 0) sub = "resume_schedule";
+    }
+    const char* commandId = typed.id[0] ? typed.id : nullptr;
     String chargeAction = payload;
     chargeAction.toLowerCase();
     const bool stop = sub == "charging" &&
@@ -719,7 +733,9 @@ void WallboxMQTT::_handleCommand(const char* subtopic, const char* payload) {
     if (!wallboxBLE.isConnected() && !stop) {
         Log.println("[MQTT] BLE not connected, ignoring command");
         if (sub == "charging" || sub == "resume_schedule" || sub == "recover_resume")
-            wallboxMQTT.publishResponse("charging", "{\"error\":\"ble_disconnected\",\"retry\":true}");
+            wallboxMQTT.publishResponse("charging", commandId
+                ? wallboxBLE.commandResultJson(commandId, "rejected", "ble_disconnected")
+                : String("{\"error\":\"ble_disconnected\",\"retry\":true}"));
         return;
     }
 
@@ -745,19 +761,28 @@ void WallboxMQTT::_handleCommand(const char* subtopic, const char* payload) {
         const wb_cmd::Plan plan = wb_cmd::buildCommand(action, value, "", "", "");
         if (plan.outcome == wb_cmd::Plan::RESPOND) {
             Log.printf("[CMD] MQTT %s: %s\n", action.c_str(), plan.responseJson.c_str());
-            wallboxMQTT.publishResponse("charging", plan.responseJson);
+            wallboxMQTT.publishResponse("charging", commandId
+                ? wallboxBLE.commandResultJson(commandId, "not_dispatched",
+                      wb_command_result::skipReason(plan.responseJson))
+                : plan.responseJson);
             return;
         }
         const uint32_t reqId = wallboxBLE.enqueueRequest(
-            plan.met.c_str(), plan.par.c_str(), WallboxBLE::ReplyMode::MQTT_PUBLISH);
+            plan.met.c_str(), plan.par.c_str(), WallboxBLE::ReplyMode::MQTT_PUBLISH,
+            nullptr, 0, commandId);
         if (reqId == 0) {
             Log.printf("[CMD] MQTT %s not accepted: BLE queue unavailable/full\n", action.c_str());
-            wallboxMQTT.publishResponse("charging", "{\"error\":\"busy\",\"retry\":true}");
+            wallboxMQTT.publishResponse("charging", commandId
+                ? wallboxBLE.commandResultJson(commandId, "rejected", "busy")
+                : String("{\"error\":\"busy\",\"retry\":true}"));
             return;
         }
         Log.printf("[CMD] MQTT %s accepted by queue (reqId=%u); charger outcome pending\n",
                    action.c_str(), (unsigned)reqId);
-        if (stop)
+        if (commandId)
+            wallboxMQTT.publishResponse("charging",
+                wallboxBLE.commandResultJson(commandId, "accepted", nullptr));
+        else if (stop)
             wallboxMQTT.publishResponse("charging", "{\"status\":\"pending\",\"stop\":\"unconfirmed\"}");
 
     } else if (sub == "current") {

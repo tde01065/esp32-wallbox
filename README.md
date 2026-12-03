@@ -406,7 +406,7 @@ provide a physical session identity or enforce authorization.
 
 | Topic | Payload | Action |
 |-------|---------|--------|
-| `wallbox/cmd/charging` | `start` / `stop` | Start/stop charging |
+| `wallbox/cmd/charging` | `start` / `stop` | Start/stop charging; also `{"action":"start","id":"..."}` for [correlated results](docs/session-observation.md#charging-command-results) |
 | `wallbox/cmd/current` | `6`-`32` | Set max current (A) |
 | `wallbox/cmd/lock` | `lock` / `unlock` | Socket lock |
 | `wallbox/cmd/reboot` | `1` | Reboot charger |

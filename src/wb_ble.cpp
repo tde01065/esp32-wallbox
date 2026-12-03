@@ -1553,6 +1553,9 @@ void WallboxBLE::_pollStatus() {
         resp = _sendCommandDirect(bapi::MET_GET_STATUS);
     }
     String observation = resp;
+    // Receipt time of `observation`: later work in this poll (a deferred STOP)
+    // must not make the sample look newer.
+    uint64_t observedAt = _chargeNowMs();
     if (!resp.isEmpty()) {
         // Charging-blip debounce (ollitaipale #47). Plus chargers occasionally
         // return a single transient "Waiting for Car"/"Paused" status mid-charge
@@ -1572,6 +1575,7 @@ void WallboxBLE::_pollStatus() {
             delay(50);
             String confirm = _sendCommandDirect(bapi::MET_GET_STATUS);
             observation = confirm;
+            observedAt = _chargeNowMs();
             int confSt = _statusStOf(confirm);
             if (confSt == 1 || confirm.isEmpty()) {
                 storeStatus = false;   // transient blip / dropped confirm — hold last-good
@@ -1606,7 +1610,7 @@ void WallboxBLE::_pollStatus() {
         _observeResume("");
     }
     _observeSessionLink();
-    if (_chargeTransportConnected()) _observeSessionStatus(observation);
+    if (_chargeTransportConnected()) _observeSessionStatus(observation, observedAt);
     // Energy meter on same cycle — lightweight & useful
     if (_state != State::CONNECTED) return;
     String meter = _sendCommandDirect(bapi::MET_GET_METER);
@@ -1661,51 +1665,6 @@ void WallboxBLE::_pollStatus() {
             _storeCache(_cachedLseJson, _seqLse, clean);
         }
     }
-}
-
-void WallboxBLE::_observeSessionLink() {
-    if (!_cacheMutex) return;
-    const bool connected = _chargeTransportConnected();
-    if (xSemaphoreTake(_cacheMutex, portMAX_DELAY) == pdTRUE) {
-        _sessionObservation.link(connected, _chargeNowMs());
-        xSemaphoreGive(_cacheMutex);
-    }
-}
-
-void WallboxBLE::_observeSessionStatus(const String& status) {
-    if (!_cacheMutex) return;
-    using wb_session_observation::Protocol;
-    const String model = inferredModel();
-    const Protocol protocol = _isZentri && _chgProject.isEmpty() ? Protocol::Zentri
-        : (model == "max" || model == "plus") ? Protocol::MaxPlus
-        : Protocol::Unknown;
-    if (xSemaphoreTake(_cacheMutex, portMAX_DELAY) == pdTRUE) {
-        _sessionObservation.status(status, protocol, _chargeNowMs());
-        xSemaphoreGive(_cacheMutex);
-    }
-}
-
-void WallboxBLE::_observeSessionLock(const String& realtime) {
-    if (!_cacheMutex) return;
-    if (xSemaphoreTake(_cacheMutex, portMAX_DELAY) == pdTRUE) {
-        _sessionObservation.lockStatus(realtime, _chargeNowMs());
-        xSemaphoreGive(_cacheMutex);
-    }
-}
-
-bool WallboxBLE::copySessionObservation(wb_session_observation::Snapshot& out) {
-    if (!_cacheMutex || xSemaphoreTake(_cacheMutex, pdMS_TO_TICKS(50)) != pdTRUE) return false;
-    out = _sessionObservation.snapshot();
-    xSemaphoreGive(_cacheMutex);
-    return true;
-}
-
-bool WallboxBLE::invalidateSessionObservation(wb_session_observation::Snapshot& out) {
-    if (!_cacheMutex || xSemaphoreTake(_cacheMutex, pdMS_TO_TICKS(50)) != pdTRUE) return false;
-    _sessionObservation.invalidate(wb_session_observation::Reason::MqttConnected, _chargeNowMs());
-    out = _sessionObservation.snapshot();
-    xSemaphoreGive(_cacheMutex);
-    return true;
 }
 
 void WallboxBLE::_pollRealtime() {

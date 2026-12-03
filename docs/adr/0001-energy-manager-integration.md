@@ -143,6 +143,14 @@ Small, independently reviewable changes:
 8. Only then consider commissioning HA-managed load balancing with Power
    Boost disabled.
 
+Step 4 is implemented; the authoritative contract is in
+[`session-observation.md`](../session-observation.md#mqtt-contract-version-1).
+It narrows two points above: charging command results report
+`accepted`/`rejected`/`not_dispatched`/`dispatched`/`failed` and never
+`verified` (physical outcome comes from observations), and a Power Boost sample
+from the current BLE link survives an MQTT reconnect with its original sample
+time. Command `id`s are echoed but not deduplicated by the gateway.
+
 M3-F07 stays merged. HA PR #65 stays blocked until steps 2–4 provide the
 simplified evidence and control contract.
 

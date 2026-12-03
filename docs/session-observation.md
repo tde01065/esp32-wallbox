@@ -1,7 +1,7 @@
 # M3 session observation and commissioning
 
-Integration direction, responsibilities and the planned additive extension of
-this contract are in [ADR 0001](adr/0001-energy-manager-integration.md).
+Integration direction and responsibilities are in
+[ADR 0001](adr/0001-energy-manager-integration.md).
 
 This is diagnostic groundwork, not connection-scoped authorization or an
 energy-access interlock. It does not change commands, Power Boost, native
@@ -11,45 +11,263 @@ before an external controller can act.
 
 ## MQTT contract, version 1
 
-The gateway publishes non-retained JSON to
-`wallbox/<haDeviceId>/session_observation` after each status observation or
-invalidation. MQTT is QoS 0; deliveries may be dropped or coalesced, and the
-subscriber may miss transitions. A new MQTT session starts with an unknown
-observation; a later status poll is required to report a plug indication.
-Neither availability nor a retained `car_connected` message proves freshness.
+This section is the authoritative gateway ↔ Home Assistant contract for
+observation, START readiness and charging command results.
 
-| Field | Meaning |
+### Topic and delivery
+
+`<base>/session_observation`, where `<base>` is `wallbox/<haDeviceId>`.
+Non-retained JSON, QoS 0. The gateway publishes the newest snapshot after a
+status or lock sample, a BLE link change, an invalidation, a readiness change
+or a Power Boost change. Deliveries may be dropped or coalesced, `sequence`
+values are skipped, and the subscriber may miss transitions. Neither
+availability nor a retained `car_connected` message proves freshness.
+
+### Representative payloads
+
+Charger stopped and ready for another START:
+
+```json
+{"version":1,"boot_id":"9f2c41d7a03b5e8812cc47f0b6a9d135","sequence":418,
+ "uptime_ms":5231877,"link_epoch":2,"ble_connected":true,
+ "plug_state":"connected","continuity":"unproven","reason":"readiness",
+ "status":4,"status_uptime_ms":5227410,"power_kw":0,"usid":1,"s":1796118806,
+ "lock_status":0,"lock_uptime_ms":5219030,"charger_status":4,
+ "charger_status_uptime_ms":5219030,"protocol":"max_plus",
+ "configured_current_a":10,"charger_l1_a":0,"charger_l2_a":0,"charger_l3_a":0,
+ "power_boost_state":"enabled","power_boost_limit_a":16,
+ "power_boost_uptime_ms":4410233,"start_ready":true,"start_blocked_reason":null,
+ "resume_state":"idle","recovery_required":false}
+```
+
+After a new BLE link, before any sample (the unknown representation):
+
+```json
+{"version":1,"boot_id":"9f2c41d7a03b5e8812cc47f0b6a9d135","sequence":502,
+ "uptime_ms":6000120,"link_epoch":3,"ble_connected":true,
+ "plug_state":"unknown","continuity":"unproven","reason":"ble_connected",
+ "status":null,"status_uptime_ms":null,"power_kw":null,"usid":null,"s":null,
+ "lock_status":null,"lock_uptime_ms":null,"charger_status":null,
+ "charger_status_uptime_ms":null,"protocol":"unknown",
+ "configured_current_a":null,"charger_l1_a":null,"charger_l2_a":null,
+ "charger_l3_a":null,"power_boost_state":"unknown","power_boost_limit_a":null,
+ "power_boost_uptime_ms":null,"start_ready":false,
+ "start_blocked_reason":"status_unknown","resume_state":"idle",
+ "recovery_required":false}
+```
+
+Unknown is `null` (`"unknown"` for `plug_state`, `protocol` and
+`power_boost_state`). A missing or malformed measurement is never reported as
+zero. All times are gateway monotonic milliseconds since boot, not wall-clock
+time.
+
+### Envelope
+
+| Field | Type | Meaning |
+|---|---|---|
+| `version` | integer | `1`. Increments only if an existing field changes meaning; ignore unknown fields. |
+| `boot_id` | string | Random 128-bit hexadecimal identifier of this gateway boot. |
+| `sequence` | integer | Strictly increasing event number within the boot. |
+| `uptime_ms` | integer | When the latest event was recorded. Not the sample time of any field and not the delivery time. |
+| `link_epoch` | integer | BLE connection count within the boot, **not** a vehicle connection identifier. |
+| `ble_connected` | boolean | Gateway's observed BLE transport state, not a guarantee of current radio connectivity. |
+| `reason` | string | Latest event: `startup`, `ble_connected`, `ble_disconnected`, `mqtt_connected`, `invalid_status`, `status`, `lock_status`, `invalid_lock`, `readiness` or `power_boost`. Do not use it to decide which samples are new; use the timestamps. |
+| `continuity` | string | Always `unproven`. No v1 value grants authorization. |
+
+### Source samples
+
+Each source has its own timestamp, taken when its reply was received. Judge
+every group separately: a new envelope never makes an older sample fresh, and
+the groups are never sampled together.
+
+**`r_dat`, timestamp `status_uptime_ms`** (every status poll, default 10 s).
+All fields in this group come from the same reply.
+
+| Field | Type, unit | Meaning |
+|---|---|---|
+| `status_uptime_ms` | integer ms, null | Sample time of this group. |
+| `status` | integer, null | Raw `r_dat.r.st`. |
+| `power_kw` | number kW, null | Raw `r_dat.r.cp`; may be absent on legacy devices. |
+| `usid` | integer, null | Raw `r_dat.r.usid`; connection identity semantics are unverified. |
+| `s` | integer, null | Raw `r_dat.r.s`; 0 is preserved. On the tested charger it marks an established charging session, not physical connection or continuity. |
+| `plug_state` | string | `connected`, `disconnected` or `unknown` from `status` and the model mapping. Not proof of physical connection or removal. |
+| `protocol` | string | `max_plus`, `zentri` or `unknown`; best-effort mapping selection. |
+| `configured_current_a` | integer A (0–255), null | `r_dat.r.cur`, the configured charging current limit. |
+| `charger_l1_a`, `charger_l2_a`, `charger_l3_a` | number A, one decimal, null | Charger phase currents, `r_dat.r.L1`–`L3` (deci-amperes) divided by 10. The household/grid meter `r_dca` is never used. |
+
+`configured_current_a` and each phase are validated individually (a
+nonnegative integer; phases up to 65535 dA): a bad value is null without
+discarding the sample. An unreadable reply, an error reply, or an invalid
+`st`, `cp` or `usid` clears the whole group (`reason: invalid_status`).
+
+**`r_sta`, own timestamps** (default 30 s).
+
+| Field | Type | Meaning |
+|---|---|---|
+| `lock_status`, `lock_uptime_ms` | 0/1, integer ms, null | `r_sta.r.lock_status`: 1 locked, 0 unlocked; never inferred from `st`. |
+| `charger_status`, `charger_status_uptime_ms` | integer, integer ms, null | Raw `r_sta.r.charger_status`. |
+
+Each is validated independently; an invalid reply clears both. Lock reporting
+is a charger-reported observation, not proof that a lock command completed.
+
+**`r_hsh` (Power Boost), timestamp `power_boost_uptime_ms`.**
+
+| Field | Type | Meaning |
+|---|---|---|
+| `power_boost_state` | `enabled`, `disabled`, `unknown` | Activation from the typed Power Boost implementation (see the README "Power Boost (DLM) control" section; verified on one setup only). |
+| `power_boost_limit_a` | integer A, null | Configured limit; the same magnitude whether enabled or disabled. |
+| `power_boost_uptime_ms` | integer ms, null | Time of that `r_hsh` read. |
+
+**Power Boost is not polled.** It is read once after each BLE connection and
+by typed `cmd/power_boost` requests, so its sample can be arbitrarily old. A
+change made in the Wallbox app, by a raw `<base>/bapi` `w_hsh`, or by the
+charger is not seen until the next read. A consumer that needs current
+evidence publishes `cmd/power_boost` = `read` (no write) and requires a newer
+`power_boost_uptime_ms`. A failed read, a write in progress, BLE loss or a
+sample from an earlier link is `unknown`.
+
+### Sample age
+
+Age at the consumer is at least
+`(uptime_ms - <sample>_uptime_ms) + (now - time of receipt)`. This omits the
+delay between the event and delivery, which the gateway cannot bound.
+
+### START readiness
+
+| Field | Type | Meaning |
+|---|---|---|
+| `start_ready` | boolean | The gateway currently knows of no reason a START (`start` or `resume`) would be refused or skipped. |
+| `start_blocked_reason` | string, null | First applicable reason below; null exactly when ready. |
+| `resume_state` | string | The resume/STOP interlock: `idle`, `pending`, `unresolved`, `failed`, `charging`, `stop-pending`, `stop-unresolved`, `stop-unsent`, `stopping`, `stop-failed`, `reconciling`, `policy-waiting`, `recovery-required`. Same names as `resume` on `response/charging`. |
+| `recovery_required` | boolean | A committed START may still take effect; only operator `recover_resume` clears it. |
+
+| `start_blocked_reason` (in precedence order) | Existing admission rule it reflects |
 |---|---|
-| `version` | Integer `1`. |
-| `boot_id` | Random 128-bit hexadecimal identifier generated for this gateway boot. |
-| `sequence` | Increasing observation/invalidation number within the boot; skipped numbers are possible. |
-| `uptime_ms` | Gateway monotonic milliseconds when the latest event was recorded, not wall-clock time or time of delivery. It is not necessarily the sample time of every field. |
-| `link_epoch` | BLE connection count within the boot, **not** a vehicle connection identifier. |
-| `ble_connected` | Gateway's observed BLE transport state, not a guarantee of current radio connectivity. |
-| `plug_state` | `connected`, `disconnected`, or `unknown`, based only on the latest sampled status and selected model mapping. These are observations, not proof of physical connection or removal. |
-| `continuity` | Always `unproven`. No v1 value grants authorization. |
-| `reason` | `startup`, `ble_connected`, `ble_disconnected`, `mqtt_connected`, `invalid_status`, `status`, `lock_status`, or `invalid_lock`. `invalid_lock` may accompany a valid `charger_status`. |
-| `status` | Raw `r_dat.r.st`, or null. |
-| `status_uptime_ms` | Monotonic time of the `r_dat` sample used for `status`, `power_kw`, `usid`, `s` and `plug_state`, or null. |
-| `power_kw` | Raw `r_dat.r.cp`, or null if absent. This is not a commanded-current value and may be absent on legacy devices. |
-| `usid` | Raw nonnegative `r_dat.r.usid`, or null if absent. Its connection identity semantics are unverified. |
-| `s` | Raw nonnegative integer `r_dat.r.s`, or null when absent or invalid; 0 is preserved. On the tested charger it marks an established charging session, not physical connection or proven continuity. |
-| `lock_status` | Independently sampled `r_sta.r.lock_status`: 1 locked, 0 unlocked, or null unknown/unavailable; never inferred from `st`. |
-| `lock_uptime_ms` | Monotonic time of the valid `r_sta` lock sample, or null when lock state is unknown. |
-| `charger_status` | Raw nonnegative integer `r_sta.r.charger_status`, or null when absent or invalid. |
-| `charger_status_uptime_ms` | Monotonic time of the valid `r_sta` charger-status sample, or null when unavailable. |
-| `protocol` | `max_plus`, `zentri`, or `unknown`; mapping selection is best effort, not a compatibility guarantee. |
+| `ble_disconnected` | A positive command is not queued without BLE. |
+| `recovery_required` | The delayed-start latch blocks admission and dispatch. |
+| `stop_pending` | A STOP is queued, executing, deferred (`stop-pending`, `stop-unresolved`) or retained unsent (`stop-unsent`). |
+| `interlock` | The resume guard blocks START, including while it holds a confirmed `charging` outcome; see `resume_state`. |
+| `recent_start` | A `w_cha` start was written less than 20 s ago; a second one would be skipped. |
+| `status_unknown` | No valid `r_dat` since boot, BLE connect, MQTT connect or the last failed read. |
+| `status_stale` | The `r_dat` sample is older than 30 s, or three status polls if longer. |
+| `session_started` | The stop guard would not send a START on this sample (`st` 1 or 2, or ≥ 0.5 kW; original Pulsar: charging only). |
 
-`r_dat` and `r_sta` are sampled separately, normally every 10 and 30 seconds,
-respectively, subject to configuration and BLE activity. An `r_dat` event does
-not refresh `r_sta` fields or vice versa. Each `r_sta` field is validated
-independently: a missing or invalid field clears that field and its timestamp;
-an invalid response clears both. An invalid `r_dat` sample or BLE or MQTT
-invalidation clears all samples. Consumers must assess the freshness of each
-sample independently, including elapsed time since receipt; a new observation
-event does not make an older field fresh. Lock reporting is a charger-reported
-observation, not an independent electrical measurement or proof that a lock
-command has completed.
+The first four are the predicate queue admission itself uses, and
+`recent_start` and `session_started` reuse the dispatch checks. The two sample
+rules are readiness evidence only: the BLE task still reads its own `r_dat`
+before writing and refuses an unreadable one. `recent_start` and
+`session_started` are deliberately conservative under a manual/schedule
+override, where the gateway sends `s_cmode` instead of `w_cha`.
+
+**A physical STOP is visible before START is ready.** After a verified START
+stopped externally, `power_kw` and the phases show zero on the first sample,
+while `start_ready` stays false until the guard has two settled samples and,
+for a resume that confirmed its policy, the following override reading from
+`r_lse` (about every 30 s). Wait for `start_ready`; do not treat zero power as
+readiness.
+
+Readiness is advisory. The gateway enforces its checks again at admission and
+dispatch. `start_ready` does not cover a full queue (`busy`), the 15 s expiry
+of a queued START, a START already queued but not yet executed, plug, lock,
+schedule or vehicle conditions, or `control_owner`.
+
+**Unlock and current changes have different rules and no readiness flag.**
+The gateway applies no interlock to `cmd/lock` or `cmd/current`: they need
+only a BLE connection (`ble_connected`) and queue space, and are **not**
+blocked by a pending STOP, the resume guard or recovery. A current value
+outside 6 A to the charger ceiling is dropped. Both are fire-and-forget with
+no result. The consumer must apply its own conditions (unlocking with a vehicle
+connected may start charging) and verify with a later `configured_current_a`
+(`status_uptime_ms`) or `lock_status` (`lock_uptime_ms`). `start_ready` never
+applies to STOP, which should always be sent when wanted.
+
+### Charging command results
+
+`<base>/cmd/charging` accepts the unchanged plain payloads and also:
+
+```json
+{"action":"start","id":"ha-7f3c9a"}
+```
+
+`action` is `start`, `stop` or `resume`. `id` is optional, 1–36 characters of
+`A-Z a-z 0-9 . _ -`. An unusable `id` rejects START and resume; a STOP still
+runs, without correlated results. Without a usable `id` the existing replies
+are published. **Firmware without this feature ignores the JSON form, STOP
+included**: use it only while the current boot's observations contain
+`start_ready`. Plain `stop` always works.
+
+Results for a command with an `id` are published non-retained on
+`<base>/response/charging`, replacing the legacy queue replies for that
+command. The topic also carries guard-state and other messages without
+`command_id`; filter on it.
+
+```json
+{"command_id":"ha-7f3c9a","result":"accepted","reason":null,
+ "resume_state":"idle","boot_id":"9f2c41d7a03b5e8812cc47f0b6a9d135",
+ "link_epoch":2,"uptime_ms":5232004}
+```
+
+```json
+{"command_id":"ha-7f3c9a","result":"dispatched","reason":null,
+ "resume_state":"pending","boot_id":"9f2c41d7a03b5e8812cc47f0b6a9d135",
+ "link_epoch":2,"uptime_ms":5233590}
+```
+
+| `result` | Meaning | `reason` |
+|---|---|---|
+| `accepted` | Queued only. Execution can still refuse it. | null |
+| `rejected` | Not queued. | `invalid_payload`, `unknown_action`, `invalid_id`, `ble_disconnected`, `busy` |
+| `not_dispatched` | No charger write was committed for this command. | `already-in-target-state`, `not-paused`, `interlocked-at-admission`, `cancelled-by-stop-or-reconciliation`, `already-started`, `not-charging`, `interlock` (see `resume_state`), `not_sent` (expired, disconnected or unreadable preflight) |
+| `dispatched` | A charger write was committed and the charger accepted it. | null |
+| `failed` | A write was committed without an accepting reply. It may still have taken effect. | `unacknowledged` |
+
+**No result reports a physical outcome**; there is no `verified` result.
+Verify with an observation that has the result's `boot_id` and `link_epoch`
+and `status_uptime_ms` greater than the result's `uptime_ms`.
+
+A STOP reported `not_dispatched` with `reason: interlock` may have its intent
+retained (`stop-pending`, `stop-unsent`); a later deferred write produces no
+further correlated result, so follow `resume_state` and the samples. A second
+STOP while one is queued is `rejected`/`busy`; the first is retained.
+
+Results are best effort: QoS 0, a four-entry queue, dropped while MQTT is down,
+and a command may end with `accepted` as its only delivered result. The gateway
+does not deduplicate `id`s. A missing result is unknown, not failure.
+
+### Boot, reconnect and replay
+
+Guaranteed:
+
+- Within one `boot_id`, `sequence` increases with every distinct snapshot, and
+  `uptime_ms` and sample timestamps never decrease.
+- BLE loss clears every sample, Power Boost included, and sets `start_ready`
+  false. After reconnect `link_epoch` is higher and values are unknown until
+  read on the new link; readiness never rests on an earlier link.
+- A new MQTT session first publishes `mqtt_connected` with `r_dat` and `r_sta`
+  fields null and `start_ready` false until a new `r_dat`.
+- A cached Power Boost sample from the **same BLE link** survives an MQTT
+  reconnect with its original `power_boost_uptime_ms`, since nothing would
+  poll it again. Republishing never changes a sample timestamp.
+
+Not guaranteed; the consumer must handle these:
+
+- **Cross-boot ordering.** `boot_id`s are random and unordered, and `sequence`
+  restarts. Comparing IDs cannot reject a late message from an earlier boot.
+  Reject retained messages, check receive-time freshness, treat any new
+  `boot_id` as unknown and suspend, and do not return to an abandoned one.
+  This narrows replay; it does not solve it.
+- **Gateway restart.** The resume guard and recovery latch are RAM only. After
+  a reboot `start_ready` can become true although a START committed before the
+  reboot may still take effect.
+- **Delayed delivery** of a QoS 0 message makes the computed sample age too
+  low.
+- **Missed transitions**, including a BLE drop and reconnect between
+  deliveries (visible only as a changed `link_epoch`) or a replug between
+  polls.
+- **Silence.** If the gateway stalls, nothing announces `status_stale`; apply a
+  receive-time limit.
+
+### Plug mapping limits
 
 The gateway's `plug_state` remains unknown for unsupported models,
 unreadable/invalid status, and `r_dat` status 6 or 19. MAX/Plus status 0 is
@@ -60,11 +278,8 @@ reliable enough to authorize a connection. Model changes, firmware differences,
 sampling gaps, status debouncing, missing data, restart and delivery delay all
 matter. A reboot, BLE interruption, failed poll, MQTT interruption or consumer
 restart must invalidate any authorization whose continuity is uncertain.
-Even without such an interruption, a quick replug can occur between samples.
-Consumers must reject stale, retained, duplicate and out-of-order data, check
-the boot ID, sequence and their own receive-time freshness, and fail closed.
-New boot IDs, link epochs, `usid` or `s` values do not prove a new physical session
-and cannot rule out an unseen new one.
+New boot IDs, link epochs, `usid` or `s` values do not prove a new physical
+session and cannot rule out an unseen new one.
 
 For the specifically tested Pulsar MAX Pro with application firmware 6.14.7,
 the operator observed `lock_status=1` with `charger_status=19` when connected,
@@ -80,6 +295,21 @@ identity freshness timestamp, and can retain earlier values after a failed
 read. The project identifies a family, not necessarily the Pro variant. They
 alone cannot prove the model and current firmware for this mapping; consumers
 need independently reliable identity and must fail closed when it is uncertain.
+
+### Size
+
+With every field at its widest the observation is 848 bytes and a command
+result 263 bytes (measured by `tests/session_readiness.py`). PubSubClient needs
+5 + 2 + topic + payload within the unchanged 1024-byte buffer, which leaves 169
+bytes of topic (a `haDeviceId` of up to 141 characters).
+
+### Compatibility
+
+All additions are additive: existing fields, topics and plain command payloads
+keep their meaning. Consumers see two new `reason` values and extra envelopes
+(readiness and Power Boost changes) that repeat unchanged sample timestamps.
+`status_uptime_ms` is now stamped on receipt of the reply, which can be
+slightly earlier than before when the same poll also executes a deferred STOP.
 
 ## Operator-supplied physical observations
 
@@ -126,8 +356,9 @@ verifies those adjustments on the tested setup only; it does not change the
 fire-and-forget command contract or establish charging safety, lock
 enforcement, or behavior on other chargers and firmware.
 
-The existing `<base>/response/charging` is non-retained, uncorrelated and may
-be lost. `requested`/`stop-pending` means intent retained, `submitted`/
+`<base>/response/charging` is non-retained and may be lost; only commands sent
+with an `id` are correlated (see "Charging command results"). In its guard-state
+messages, `requested`/`stop-pending` means intent retained, `submitted`/
 `stopping` means submission, not physical completion; `observed-stopped` means
 settled samples, not proof a delayed start cannot still execute. Unresolved,
 failed and recovery-required states require intervention. Zero power, an ACK,
@@ -211,13 +442,24 @@ settings only after the operator confirms safety. For a delayed or ambiguous
 gateway command follow the deliberate recovery procedure in the README; never
 reboot merely to bypass the latch.
 
-## Compatibility, deployment and rollback
+## Deployment, commissioning and rollback
 
-Existing MQTT topics and commands are unchanged. This additive contract can be
-deployed before a compatible consumer, but it does not enable physical
-authorization; the HA consumer must remain fail closed until the hardware
-blockers are resolved. Firmware and HA changes require separate operator
-review and deployment; no automatic deployment is part of this work. To roll
-back, first disable the consumer and use manual Wallbox operation, then restore
-the previous gateway firmware using the operator's approved procedure. Do not
-assume rollback or reboot cancels a charger-side pending operation.
+This does not enable physical authorization; the HA consumer must remain fail
+closed until the hardware blockers are resolved. Firmware and HA changes require
+separate operator review and deployment; no automatic deployment is part of this
+work. To roll back, first disable the consumer and use manual Wallbox operation,
+then restore the previous gateway firmware using the operator's approved
+procedure. Do not assume rollback or reboot cancels a charger-side pending
+operation.
+
+Observation, readiness and command results are tested offline with simulated
+charger replies only. Still to be commissioned on hardware, with supervision:
+
+- `configured_current_a` and `charger_l1_a`-`l3_a` against the Wallbox app and
+  an independent current measurement, idle and charging.
+- After a STOP from the Wallbox app (the M3-F10 case): zero power appears before
+  `start_ready`, and a START sent once ready is accepted and physically starts.
+- `power_boost_state`/`limit_a` after BLE connect and after `cmd/power_boost`
+  `read`.
+- BLE loss, MQTT loss and gateway restart produce the unknown states above.
+- Command results for an accepted, a skipped and a rejected START.

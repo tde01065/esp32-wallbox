@@ -15,7 +15,7 @@ const char* expiredReply() {
 
 uint32_t WallboxBLE::enqueueRequest(const char* met, const char* par,
                                     ReplyMode replyMode, TaskHandle_t waiter,
-                                    uint32_t bapiTimeoutMs) {
+                                    uint32_t bapiTimeoutMs, const char* commandId) {
     if (!_reqQueue || !met || !_reqAdmissionMutex) {
         Log.println("[BLE] enqueueRequest: queue/admission not initialized");
         return 0;
@@ -30,6 +30,7 @@ uint32_t WallboxBLE::enqueueRequest(const char* met, const char* par,
     } while (req.reqId == 0);
     strncpy(req.met, met, sizeof(req.met) - 1);
     if (par) strncpy(req.par, par, sizeof(req.par) - 1);
+    if (commandId) strncpy(req.commandId, commandId, sizeof(req.commandId) - 1);
     req.replyMode = replyMode;
     req.waiter = waiter;
     req.enqueuedAt = _chargeNowMs();
@@ -46,9 +47,7 @@ uint32_t WallboxBLE::enqueueRequest(const char* met, const char* par,
     }
     req.chargeGeneration = _chargeGeneration.load() + (barrier ? 1 : 0);
     req.stopDeferred = stop && !isConnected();
-    req.blockedPositive = positive && (_resumeGuard.blocksStart() ||
-        _resumeGuard.state() == wb_resume_guard::Guard::State::Charging ||
-        _priorityStopPending || _priorityStopInFlight);
+    req.blockedPositive = positive && _positiveInterlock() != nullptr;
     bool queued;
     if (stop) {
         // Even a duplicate STOP cancels older positive requests. Keep the
@@ -72,6 +71,27 @@ uint32_t WallboxBLE::enqueueRequest(const char* met, const char* par,
         return 0;
     }
     return req.reqId;
+}
+
+// Shared by queue admission and advisory readiness; caller holds the
+// admission lock.
+const char* WallboxBLE::_positiveInterlock() const {
+    const auto state = _resumeGuard.state();
+    if (_resumeGuard.recoveryRequired() ||
+        state == wb_resume_guard::Guard::State::RecoveryRequired) return "recovery_required";
+    if (_priorityStopPending || _priorityStopInFlight || _resumeGuard.stopPending() ||
+        state == wb_resume_guard::Guard::State::StopUnsent) return "stop_pending";
+    if (_resumeGuard.blocksStart() ||
+        state == wb_resume_guard::Guard::State::Charging) return "interlock";
+    return nullptr;
+}
+
+bool WallboxBLE::_recentlySent(wb_stop_guard::Kind kind) const {
+    const bool stop = kind == wb_stop_guard::Kind::Stop;
+    const bool valid = stop ? _lastStopSentValid : static_cast<bool>(_lastStartSentValid);
+    const uint32_t last = stop ? _lastStopSentMs : static_cast<uint32_t>(_lastStartSentMs);
+    return valid && (millis() - last) <
+        (stop ? wb_stop_guard::kRecentMs : wb_stop_guard::kRecentStartMs);
 }
 
 bool WallboxBLE::_takeNextRequest(BleReq& req) {
@@ -138,6 +158,12 @@ void WallboxBLE::_chargeReconnected() {
 }
 
 String WallboxBLE::_executeChargeRequest(const BleReq& req, uint32_t timeoutMs) {
+    const String resp = _runChargeRequest(req, timeoutMs);
+    if (req.commandId[0]) _reportCommandResult(req.commandId, resp, _chargeWriteCommitted);
+    return resp;
+}
+
+String WallboxBLE::_runChargeRequest(const BleReq& req, uint32_t timeoutMs) {
     xSemaphoreTake(_reqAdmissionMutex, portMAX_DELAY);
     _executingGeneration = req.chargeGeneration;
     _executingEnqueuedAt = req.enqueuedAt;
@@ -241,11 +267,7 @@ String WallboxBLE::_sendChargeGuarded(const char* par, uint32_t timeoutMs, bool 
             _stopAwaitingReconnect = false;
         _resumeGuard.requestStop(millis());
     }
-    const uint32_t last = kind == wb_stop_guard::Kind::Stop ? _lastStopSentMs : _lastStartSentMs;
-    const uint32_t win = kind == wb_stop_guard::Kind::Stop ? wb_stop_guard::kRecentMs
-                                                          : wb_stop_guard::kRecentStartMs;
-    const bool lastValid = kind == wb_stop_guard::Kind::Stop ? _lastStopSentValid : _lastStartSentValid;
-    const bool recent = lastValid && (millis() - last) < win;
+    const bool recent = _recentlySent(kind);
     const bool legacy = _isZentri && _chgProject.length() == 0;
     if (kind == wb_stop_guard::Kind::Stop && deferred && legacy) {
         _resumeGuard.stopUnconfirmed(millis());
