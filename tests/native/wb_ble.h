@@ -28,6 +28,7 @@ inline void xSemaphoreGive(SemaphoreHandle_t mutex) { mutex->unlock(); }
 extern uint64_t nativeNow;
 inline uint32_t millis() { return static_cast<uint32_t>(nativeNow); }
 inline void vTaskDelay(uint32_t ms) { nativeNow += ms; }
+inline void delay(uint32_t ms) { nativeNow += ms; }
 
 class WallboxBLE;
 int xQueueSend(WallboxBLE* queue, const void* req, uint32_t);
@@ -59,7 +60,7 @@ public:
     const char* _positiveInterlock() const;
     bool _recentlySent(wb_stop_guard::Kind kind) const;
     wb_session_observation::CommandGate _commandGate();
-    void _reportCommandResult(const char* commandId, const String& reply, bool written);
+    void _reportCommandResult(const char* commandId, const String& reply, bool committed);
     String commandResultJson(const char* commandId, const char* result, const char* reason);
     void setSessionBootId(const char* bootId);
     bool copySessionObservation(wb_session_observation::Snapshot& out);
@@ -75,6 +76,13 @@ public:
     String _sendChargeGuarded(const char* par, uint32_t timeoutMs, bool deferred = false);
     String _resumeCharging(uint32_t timeoutMs);
     String _reconcileResume();
+    struct PolledStatus {
+        String status;
+        String observation;
+        uint64_t observedAt = 0;
+    };
+    PolledStatus _readPolledStatus();
+    String _cachedStatusJson;
     void _observeResume(const String& status);
     void _observeResumePolicy(const String& fresh);
     void _reportResumeState(bool force = false);

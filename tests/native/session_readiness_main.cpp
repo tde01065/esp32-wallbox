@@ -4,6 +4,7 @@
 // SIMULATED and do not prove charger behaviour.
 #include "wb_ble.h"
 #include "wb_log.h"
+#include "wb_charging_command.h"
 
 #include <ArduinoJson.h>
 #include <cassert>
@@ -260,6 +261,36 @@ void stopVisibleBeforeReady() {
     assert(seen.sequence() > before && seen.d["reason"] == "readiness");
     assert(seen.d["status_uptime_ms"].as<uint64_t>() == statusAt);
     assert(!admissionBlocksStart(ble));
+}
+
+// The published view of a failed poll between settled readings and the
+// override reading, through the production status read.
+void failedPollReadiness() {
+    WallboxBLE ble;
+    linkUp(ble);
+    poll(ble, paused);
+    assert(ble.enqueueRequest("s_cmode", "{\"mode\":0}"));
+    ble.expect("r_dat", "null", paused);
+    ble.expect("s_cmode", "{\"mode\":0}", ack);
+    ble.drain();
+    ble._observeResumePolicy(automatic);
+    ble._observeResumePolicy(automatic);
+    poll(ble, charging);
+    poll(ble, paused);
+    poll(ble, paused);
+    ble.expect("r_dat", "null", "");
+    ble.expect("r_dat", "null", "");
+    const auto failed = ble._readPolledStatus();
+    assert(failed.status.isEmpty() && ble.expected.empty());
+    ble._observeSessionStatus(failed.observation, failed.observedAt);
+    ble._observeResumePolicy(overridden);
+    Seen seen = publish(ble);
+    assert(seen.blocked("interlock") && seen.d["resume_state"] == "policy-waiting");
+    assert(admissionBlocksStart(ble));
+    poll(ble, paused);
+    assert(publish(ble).blocked("interlock"));
+    poll(ble, paused);
+    assert(publish(ble).ready() && !admissionBlocksStart(ble));
 }
 
 // The plain w_cha path also keeps its recent-start window.
@@ -534,6 +565,293 @@ void commandResults() {
         assert(body.find("command_id") == String::npos);
 }
 
+// Commitment precedes the NimBLE write, so a committed attempt without an
+// accepting reply is "failed" whether or not any byte reached the charger.
+void dispatchCommitment() {
+    struct Command { const char* met; const char* par; const char* preflight; };
+    const Command commands[] = {
+        {"w_cha", "1", paused},
+        {"w_cha", "2", charging},
+        {"s_cmode", "{\"mode\":0}", paused},
+    };
+    for (const Command& c : commands) {
+        // The write fails and drops the link, as _sendCommandDirect does.
+        WallboxBLE writeFailed;
+        writeFailed._mqttPubEnabled = true;
+        assert(send(writeFailed, c.met, c.par, "w1"));
+        writeFailed.expect("r_dat", "null", c.preflight);
+        writeFailed.expect(c.met, c.par, "", [&] { writeFailed.connected = false; });
+        writeFailed.drain();
+        expectResult(writeFailed, "w1", "failed", "unacknowledged");
+
+        WallboxBLE refused;
+        refused._mqttPubEnabled = true;
+        assert(send(refused, c.met, c.par, "w2"));
+        refused.expect("r_dat", "null", c.preflight);
+        refused.expect(c.met, c.par, "{\"error\":{\"code\":6}}");
+        refused.drain();
+        expectResult(refused, "w2", "failed", "unacknowledged");
+
+        // The link drops after the preflight but before commitment.
+        WallboxBLE uncommitted;
+        uncommitted._mqttPubEnabled = true;
+        assert(send(uncommitted, c.met, c.par, "w3"));
+        uncommitted.expect("r_dat", "null", c.preflight);
+        uncommitted.beforeCommit = [&] { uncommitted.connected = false; };
+        uncommitted.drain();
+        const bool stop = std::strcmp(c.par, "2") == 0;
+        expectResult(uncommitted, "w3", "not_dispatched", stop ? "interlock" : "not_sent");
+        assert(uncommitted.wire.size() == 1);  // The preflight only.
+
+        WallboxBLE accepted;
+        accepted._mqttPubEnabled = true;
+        assert(send(accepted, c.met, c.par, "w4"));
+        accepted.expect("r_dat", "null", c.preflight);
+        accepted.expect(c.met, c.par, ack);
+        accepted.drain();
+        expectResult(accepted, "w4", "dispatched", nullptr);
+    }
+    // An unreadable resume preflight writes nothing but latches the guard.
+    WallboxBLE unreadable;
+    unreadable._mqttPubEnabled = true;
+    assert(send(unreadable, "s_cmode", "{\"mode\":0}", "w5"));
+    unreadable.expect("r_dat", "null", "");
+    unreadable.drain();
+    expectResult(unreadable, "w5", "not_dispatched", "interlock");
+    assert(lastResult(unreadable, "w5")["resume_state"] == "failed");
+    assert(unreadable.wire.size() == 1);
+}
+
+// Published bodies on response/charging, in the order the handler produced them.
+std::vector<String> handled;
+bool route(const char* sub, const char* payload) {
+    return wb_charging_command::handle(sub, payload,
+        [](const String& body) { handled.push_back(body); });
+}
+
+JsonDocument parsed(const String& body) {
+    JsonDocument d;
+    assert(deserializeJson(d, body) == DeserializationError::Ok);
+    return d;
+}
+
+// The BLE task's drain: execute, then report any guard transition.
+void execute(WallboxBLE& ble) {
+    ble.drain();
+    ble._reportResumeState();
+    assert(ble.expected.empty());
+}
+
+// The execution result for an id; guard messages may follow it on the topic.
+void expectResultAnywhere(const WallboxBLE& ble, const char* id, const char* result) {
+    for (auto it = ble.publications.rbegin(); it != ble.publications.rend(); ++it) {
+        const JsonDocument d = parsed(*it);
+        if (d["command_id"] == id) {
+            assert(d["result"] == result);
+            return;
+        }
+    }
+    assert(false);
+}
+
+// The locked and paused override paths: where readiness is published, the
+// production planner's s_cmode START is admitted and written.
+void resumeReadiness() {
+    WallboxBLE& ble = wallboxBLE;
+    ble._mqttPubEnabled = true;
+    ble.paused = true;  // Manual override: control_mode=1.
+    linkUp(ble);
+    const char* locked = "{\"r\":{\"st\":6,\"cp\":0}}";
+    for (const char* status : {locked, paused}) {
+        poll(ble, status);
+        assert(publish(ble).ready());
+        assert(route("charging", "{\"action\":\"start\",\"id\":\"r1\"}"));
+        assert(ble.queue.back().blockedPositive == false);
+        assert(std::strcmp(ble.queue.back().met, "s_cmode") == 0);
+        ble.expect("r_dat", "null", status);
+        ble.expect("s_cmode", "{\"mode\":0}", ack);
+        execute(ble);
+        expectResultAnywhere(ble, "r1", "dispatched");
+        // Externally stopped again after verified charging.
+        ble._observeResumePolicy(automatic);
+        ble._observeResumePolicy(automatic);
+        poll(ble, charging);
+        poll(ble, paused);
+        poll(ble, paused);
+        ble._observeResumePolicy(overridden);
+        assert(publish(ble).ready());
+        nativeNow += 30000;
+    }
+
+    // Difference 1: recent_start. The window applies to w_cha only, so a resume
+    // would be written; readiness returns when the 20 s window ends.
+    ble.paused = false;
+    poll(ble, paused);
+    assert(route("charging", "start"));
+    ble.expect("r_dat", "null", paused);
+    ble.expect("w_cha", "1", ack);
+    execute(ble);
+    poll(ble, charging);
+    poll(ble, paused);
+    poll(ble, paused);
+    ble.paused = true;
+    assert(publish(ble).blocked("recent_start"));
+    assert(route("charging", "start"));
+    ble.expect("r_dat", "null", paused);
+    ble.expect("s_cmode", "{\"mode\":0}", ack);
+    execute(ble);
+
+    // Difference 2: st 2 under an override. Readiness stays false for as long
+    // as st 2 lasts, although a START would be routed to s_cmode and written.
+    WallboxBLE waitingCar;
+    waitingCar._mqttPubEnabled = true;
+    linkUp(waitingCar);
+    for (int i = 0; i < 30; ++i) {
+        nativeNow += 10000;
+        poll(waitingCar, waiting);
+        assert(publish(waitingCar).blocked("session_started"));
+    }
+    // If the charger rejects it (measured for st 2), the guard latches.
+    assert(send(waitingCar, "s_cmode", "{\"mode\":0}", "r2"));
+    waitingCar.expect("r_dat", "null", waiting);
+    waitingCar.expect("s_cmode", "{\"mode\":0}", "{\"error\":{\"code\":6}}");
+    execute(waitingCar);
+    expectResultAnywhere(waitingCar, "r2", "failed");
+    assert(publish(waitingCar).d["resume_state"] == "failed");
+
+    // Not a readiness/execution difference: only st 4 or 0 settles a verified
+    // session, so st 6 keeps both readiness and execution blocked.
+    WallboxBLE lockedAfter;
+    linkUp(lockedAfter);
+    poll(lockedAfter, paused);
+    assert(lockedAfter.enqueueRequest("s_cmode", "{\"mode\":0}"));
+    lockedAfter.expect("r_dat", "null", paused);
+    lockedAfter.expect("s_cmode", "{\"mode\":0}", ack);
+    lockedAfter.drain();
+    poll(lockedAfter, charging);
+    for (int i = 0; i < 5; ++i) poll(lockedAfter, locked);
+    assert(publish(lockedAfter).blocked("interlock"));
+    assert(publish(lockedAfter).d["resume_state"] == "charging");
+
+    // STOP is the ordinary way out of st 2 and leads back to readiness.
+    WallboxBLE stopped;
+    linkUp(stopped);
+    poll(stopped, waiting);
+    assert(stopped.enqueueRequest("w_cha", "2"));
+    stopped.expect("r_dat", "null", waiting);
+    stopped.expect("w_cha", "2", ack);
+    stopped.drain();
+    poll(stopped, paused);
+    poll(stopped, paused);
+    assert(publish(stopped).ready());
+}
+
+// The production MQTT routing of the charging topics.
+void mqttRouting() {
+    WallboxBLE& ble = wallboxBLE;
+    ble._mqttPubEnabled = true;
+    ble.setSessionBootId("0123456789abcdef0123456789abcdef");
+    linkUp(ble);
+    poll(ble, paused);
+
+    // Plain START: queued, nothing published at admission.
+    assert(route("charging", "start") && handled.empty());
+    ble.expect("r_dat", "null", paused);
+    ble.expect("w_cha", "1", ack);
+    execute(ble);
+    poll(ble, charging);
+    ble.publications.clear();
+
+    // Correlated STOP and a plain duplicate share the topic.
+    assert(route("charging", "{\"action\":\"stop\",\"id\":\"m1\"}"));
+    assert(handled.size() == 1);
+    JsonDocument d = parsed(handled[0]);
+    assert(d["command_id"] == "m1" && d["result"] == "accepted" && d["reason"].isNull());
+    assert(!route("charging", "stop"));  // The slot is occupied.
+    d = parsed(handled.back());
+    assert(d["error"] == "busy" && d["command_id"].isUnbound() && d["result"].isUnbound());
+    ble.expect("r_dat", "null", charging);
+    ble.expect("w_cha", "2", ack);
+    execute(ble);
+
+    // Accepted comes from admission only; execution reports another result.
+    int results = 0, legacy = 0;
+    for (const String& body : ble.publications) {
+        d = parsed(body);
+        if (d["command_id"].isUnbound()) {
+            assert(d["result"].isUnbound());
+            ++legacy;
+        } else {
+            assert(d["command_id"] == "m1" && d["result"] == "dispatched");
+            ++results;
+        }
+    }
+    // The guard transition follows the result, so "latest" is not the result.
+    assert(results == 1 && legacy > 0);
+    assert(parsed(ble.publications.back())["command_id"].isUnbound());
+
+    // Plain STOP keeps its pending reply.
+    poll(ble, paused);
+    poll(ble, paused);
+    handled.clear();
+    assert(route("charging", "STOP") && handled.size() == 1);
+    assert(handled[0] == "{\"status\":\"pending\",\"stop\":\"unconfirmed\"}");
+    ble.expect("r_dat", "null", paused);
+    execute(ble);
+
+    // Rejections and planner skips: one result, no "accepted", nothing queued.
+    struct Case { const char* sub; const char* payload; const char* result; const char* reason; };
+    const Case cases[] = {
+        {"charging", "{\"action\":\"go\",\"id\":\"m2\"}", "rejected", "unknown_action"},
+        {"charging", "{\"action\":\"resume\",\"id\":\"m2\"}", "not_dispatched", "not-paused"},
+    };
+    for (const Case& c : cases) {
+        handled.clear();
+        assert(!route(c.sub, c.payload) && ble.queue.empty() && handled.size() == 1);
+        d = parsed(handled[0]);
+        assert(d["command_id"] == "m2" && d["result"] == c.result && d["reason"] == c.reason);
+    }
+    handled.clear();
+    ble.charging = true;
+    assert(!route("charging", "{\"action\":\"start\",\"id\":\"m3\"}"));
+    assert(parsed(handled.back())["reason"] == "already-in-target-state");
+    assert(!route("charging", "start"));
+    assert(handled.back() == "{\"status\":\"ok\",\"skipped\":\"already-in-target-state\"}");
+    ble.charging = false;
+    assert(!route("resume_schedule", ""));
+    assert(handled.back() == "{\"status\":\"ok\",\"skipped\":\"not-paused\"}");
+    // Only cmd/charging takes the JSON form.
+    ble.paused = false;
+    assert(!route("resume_schedule", "{\"action\":\"start\",\"id\":\"m4\"}"));
+    assert(handled.back().find("command_id") == String::npos);
+    handled.clear();
+    assert(!route("charging", "dance") && handled.empty() && ble.queue.empty());
+
+    // A full queue.
+    ble.queueFull = true;
+    assert(!route("charging", "start"));
+    assert(handled.back() == "{\"error\":\"busy\",\"retry\":true}");
+    assert(!route("charging", "{\"action\":\"start\",\"id\":\"m5\"}"));
+    assert(parsed(handled.back())["reason"] == "busy");
+    ble.queueFull = false;
+
+    // BLE down: START is refused; STOP is still queued.
+    ble.connected = false;
+    for (const char* sub : {"charging", "resume_schedule", "recover_resume"}) {
+        assert(!route(sub, "start"));
+        assert(handled.back() == "{\"error\":\"ble_disconnected\",\"retry\":true}");
+    }
+    assert(!route("charging", "{\"action\":\"start\",\"id\":\"m6\"}"));
+    assert(parsed(handled.back())["reason"] == "ble_disconnected" && ble.queue.empty());
+    assert(route("charging", "{\"action\":\"stop\",\"id\":\"m7\"}"));
+    assert(parsed(handled.back())["result"] == "accepted");
+
+    assert(wb_charging_command::handles("charging"));
+    assert(wb_charging_command::handles("resume_schedule"));
+    assert(wb_charging_command::handles("recover_resume"));
+    assert(!wb_charging_command::handles("current") && !wb_charging_command::handles("lock"));
+}
+
 // Largest serialization of every field at once (not a reachable state).
 void sizes() {
     obs::Snapshot s;
@@ -591,6 +909,10 @@ int main(int argc, char** argv) {
     else if (scenario == "existing-fields") existingFieldsKept();
     else if (scenario == "command-payloads") commandPayloads();
     else if (scenario == "command-results") commandResults();
+    else if (scenario == "dispatch-commitment") dispatchCommitment();
+    else if (scenario == "resume-readiness") resumeReadiness();
+    else if (scenario == "mqtt-routing") mqttRouting();
+    else if (scenario == "failed-poll-readiness") failedPollReadiness();
     else if (scenario == "sizes") sizes();
     else return 2;
     return 0;

@@ -20,6 +20,7 @@ SOURCES = (
     "src/wb_charge_control.cpp", "src/wb_power_boost.cpp",
     "src/wb_power_boost_control.cpp", "src/wb_session_observation.cpp",
     "src/wb_session_control.cpp", "src/wb_command_result.cpp",
+    "src/wb_charging_command.cpp",
     "tests/native/session_readiness_main.cpp",
 )
 
@@ -65,7 +66,8 @@ class TestSessionReadiness(unittest.TestCase):
             "sources", "publication", "reconnect", "session-states",
             "stop-visible-before-ready", "recent-start", "unresolved-and-recovery",
             "pending-stop", "power-boost", "existing-fields", "command-payloads",
-            "command-results",
+            "command-results", "dispatch-commitment", "resume-readiness",
+            "mqtt-routing", "failed-poll-readiness",
         ):
             with self.subTest(scenario=scenario):
                 result = self.run_binary(scenario)

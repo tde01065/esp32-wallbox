@@ -232,6 +232,7 @@ class TestStopGuard(unittest.TestCase):
             "m3-f09-guard", "m3-f09-verified-external-stop",
             "m3-f09-unsettled-stop", "m3-f09-unverified-start",
             "m3-f09-disconnect-ambiguous-start", "m3-f09-stop-priority",
+            "m3-f09-failed-poll",
         ):
             with self.subTest(scenario=scenario):
                 result = subprocess.run(

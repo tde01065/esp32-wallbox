@@ -25,8 +25,9 @@ struct Dispatch {
     const char* result;  // "dispatched", "not_dispatched" or "failed"
     const char* reason;  // nullptr for "dispatched"
 };
-// reply: what the BLE task produced. written: a charger write was committed.
-Dispatch classify(const String& reply, bool written);
+// reply: what the BLE task produced. committed: dispatch was committed. That
+// precedes the BLE write, so it does not show that anything was transmitted.
+Dispatch classify(const String& reply, bool committed);
 
 // Fixed-vocabulary reason of a skip reply ("skipped"), else "not_sent".
 const char* skipReason(const String& reply);

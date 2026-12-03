@@ -155,16 +155,28 @@ delay between the event and delivery, which the gateway cannot bound.
 The first four are the predicate queue admission itself uses, and
 `recent_start` and `session_started` reuse the dispatch checks. The two sample
 rules are readiness evidence only: the BLE task still reads its own `r_dat`
-before writing and refuses an unreadable one. `recent_start` and
-`session_started` are deliberately conservative under a manual/schedule
-override, where the gateway sends `s_cmode` instead of `w_cha`.
+before writing and refuses an unreadable one.
+
+Under a manual/schedule override the gateway executes `start` and `resume` as
+`s_cmode {"mode":0}` instead of `w_cha`. With a locked (`st` 6) or paused
+(`st` 4) zero-power sample and an idle guard, `start_ready` is true and that
+command is admitted. Readiness is deliberately more conservative than this
+path in two cases:
+
+| Case | What execution would do | Consequence of following readiness |
+|---|---|---|
+| `recent_start` | The 20 s window applies to `w_cha` only; `s_cmode` would be written. | A START waits at most for the rest of the window. |
+| `session_started` with `st` 2 and less than 0.5 kW | Writes `s_cmode` and relies on its reply. `s_cmode` was measured as rejected in `st` 2, which leaves the guard `failed` until charging is observed or `recover_resume`. | `start_ready` stays false for as long as `st` 2 lasts, with no timeout. A STOP is the ordinary way out; readiness returns after settled samples. |
 
 **A physical STOP is visible before START is ready.** After a verified START
 stopped externally, `power_kw` and the phases show zero on the first sample,
 while `start_ready` stays false until the guard has two settled samples and,
 for a resume that confirmed its policy, the following override reading from
 `r_lse` (about every 30 s). Wait for `start_ready`; do not treat zero power as
-readiness.
+readiness. A failed, unreadable or suppressed status poll discards the settled
+samples collected so far, so two new ones are needed. Only `st` 4 or 0 with
+`cp` 0 settles: a verified session that ends in any other state, `st` 6
+included, stays blocked (readiness and execution alike).
 
 Readiness is advisory. The gateway enforces its checks again at admission and
 dispatch. `start_ready` does not cover a full queue (`busy`), the 15 s expiry
@@ -198,8 +210,19 @@ included**: use it only while the current boot's observations contain
 
 Results for a command with an `id` are published non-retained on
 `<base>/response/charging`, replacing the legacy queue replies for that
-command. The topic also carries guard-state and other messages without
-`command_id`; filter on it.
+command. The topic is shared:
+
+- Guard-state messages and the replies to plain commands carry neither
+  `command_id` nor `result`. They are never a result, for any command.
+- A consumer takes a message as its result only if `command_id` equals the id
+  it sent. The latest message on the topic may belong to anything else; a
+  guard-state message commonly follows a result.
+- A `rejected` result for an unusable `id` has `command_id: null` and matches
+  no command.
+- `accepted` is the only non-final result. `rejected` and a planner skip
+  (`not_dispatched`) arrive without it, and it may be lost. It must never
+  replace another result for the same id; do not order results by `uptime_ms`.
+- Use a new `id` for every command. The gateway does not deduplicate them.
 
 ```json
 {"command_id":"ha-7f3c9a","result":"accepted","reason":null,
@@ -215,15 +238,23 @@ command. The topic also carries guard-state and other messages without
 
 | `result` | Meaning | `reason` |
 |---|---|---|
-| `accepted` | Queued only. Execution can still refuse it. | null |
+| `accepted` | Queued only: nothing written, no charger reply. Execution can still refuse it. | null |
 | `rejected` | Not queued. | `invalid_payload`, `unknown_action`, `invalid_id`, `ble_disconnected`, `busy` |
-| `not_dispatched` | No charger write was committed for this command. | `already-in-target-state`, `not-paused`, `interlocked-at-admission`, `cancelled-by-stop-or-reconciliation`, `already-started`, `not-charging`, `interlock` (see `resume_state`), `not_sent` (expired, disconnected or unreadable preflight) |
-| `dispatched` | A charger write was committed and the charger accepted it. | null |
-| `failed` | A write was committed without an accepting reply. It may still have taken effect. | `unacknowledged` |
+| `not_dispatched` | Known not to have reached dispatch commitment: nothing was written for this command. | `already-in-target-state`, `not-paused`, `interlocked-at-admission`, `cancelled-by-stop-or-reconciliation`, `already-started`, `not-charging`, `interlock` (see `resume_state`), `not_sent` (expired, disconnected or unreadable preflight) |
+| `dispatched` | Dispatch was committed and the charger returned an accepting reply to it. | null |
+| `failed` | Dispatch was committed and no accepting reply followed. Whether it took effect is unknown. | `unacknowledged` |
+
+**Commitment is not transmission.** It is the last point at which STOP,
+expiry or disconnect can cancel a write, and it precedes the BLE write call.
+`failed` therefore covers a write that failed or was only partly sent, a lost or
+late reply and an explicit charger rejection; the gateway does not distinguish
+them. A resume whose fresh status read fails writes nothing but latches the
+guard: it reports `not_dispatched` / `interlock` with `resume_state: failed`.
 
 **No result reports a physical outcome**; there is no `verified` result.
 Verify with an observation that has the result's `boot_id` and `link_epoch`
-and `status_uptime_ms` greater than the result's `uptime_ms`.
+and `status_uptime_ms` greater than the `uptime_ms` of the `dispatched` or
+`failed` result.
 
 A STOP reported `not_dispatched` with `reason: interlock` may have its intent
 retained (`stop-pending`, `stop-unsent`); a later deferred write produces no
@@ -233,6 +264,19 @@ STOP while one is queued is `rejected`/`busy`; the first is retained.
 Results are best effort: QoS 0, a four-entry queue, dropped while MQTT is down,
 and a command may end with `accepted` as its only delivered result. The gateway
 does not deduplicate `id`s. A missing result is unknown, not failure.
+
+### Home Assistant migration (recommended)
+
+1. **START:** send the correlated JSON form only after a fresh, non-retained
+   observation of the current `boot_id` contains `start_ready`. That
+   establishes support; send when `start_ready` is true.
+2. **STOP:** always send plain `stop`, whatever the gateway firmware. Older
+   firmware ignores the JSON form, and a rollback can happen unnoticed.
+3. **Outcome:** verify every physical effect from observations. A result,
+   `dispatched` included, is not proof, and a missing result is unknown. Plain
+   `stop` has no correlated result.
+4. **Lock and current:** keep the existing plain `cmd/lock` and `cmd/current`
+   commands and verify them from `lock_status` and `configured_current_a`.
 
 ### Boot, reconnect and replay
 
@@ -261,6 +305,9 @@ Not guaranteed; the consumer must handle these:
   reboot may still take effect.
 - **Delayed delivery** of a QoS 0 message makes the computed sample age too
   low.
+- **Settled samples across a BLE gap.** A failed status poll resets them, but a
+  link loss and reconnect between polls does not: settled samples from before
+  the gap are kept and can count together with later ones.
 - **Missed transitions**, including a BLE drop and reconnect between
   deliveries (visible only as a changed `link_epoch`) or a replug between
   polls.

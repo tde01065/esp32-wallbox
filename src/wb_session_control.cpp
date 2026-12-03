@@ -98,8 +98,8 @@ String WallboxBLE::commandResultJson(const char* commandId, const char* result,
         {bootId, linkEpoch, _chargeNowMs(), _resumeGuard.name()});
 }
 
-void WallboxBLE::_reportCommandResult(const char* commandId, const String& reply, bool written) {
-    const wb_command_result::Dispatch outcome = wb_command_result::classify(reply, written);
+void WallboxBLE::_reportCommandResult(const char* commandId, const String& reply, bool committed) {
+    const wb_command_result::Dispatch outcome = wb_command_result::classify(reply, committed);
     if (_mqttPubEnabled)
         _enqueueMqttPub("charging", std::make_shared<String>(
             commandResultJson(commandId, outcome.result, outcome.reason)));

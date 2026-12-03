@@ -3,6 +3,7 @@
 
 #include <cassert>
 #include <cstring>
+#include <initializer_list>
 #include <string>
 
 namespace {
@@ -49,6 +50,18 @@ void verifiedLockedStart(WallboxBLE& ble) {
     ble._observeResume(waiting);
     ble._observeResume(charging);  // Physical verification: power above 0.5 kW.
     assert(ble._resumeGuard.state() == State::Charging);
+}
+
+// One poll through the production read (retry and blip debounce), then the
+// _pollStatus feed: only a storable reply reaches the cache and the guard.
+void statusPoll(WallboxBLE& ble, std::initializer_list<const char*> replies) {
+    for (const char* reply : replies) ble.expect("r_dat", "null", reply);
+    const auto poll = ble._readPolledStatus();
+    assert(ble.expected.empty());
+    if (!poll.status.isEmpty()) {
+        ble._cachedStatusJson = poll.status;
+        ble._observeResume(poll.status);
+    }
 }
 
 void recover(WallboxBLE& ble, const char* status = paused) {
@@ -997,6 +1010,80 @@ int runChargeScenario(const std::string& scenario) {
         assert(policy._resumeGuard.state() == State::PolicyWaiting);
         assert(policy.enqueueRequest("w_cha", "1"));
         assert(has(policy.drain(), "interlocked"));
+    } else if (scenario == "m3-f09-failed-poll") {
+        // A failed, unreadable or suppressed poll between settled readings and
+        // the override reading invalidates the settled evidence.
+        const char* error = "{\"error\":{\"code\":6}}";
+        for (int kind = 0; kind < 4; ++kind) {
+            WallboxBLE b;
+            verifiedLockedStart(b);
+            b._cachedStatusJson = charging;
+            statusPoll(b, {paused, paused});  // Charging -> stopped, confirmed.
+            statusPoll(b, {paused});
+            assert(b._resumeGuard.state() == State::PolicyWaiting);
+            if (kind == 0) statusPoll(b, {"", ""});        // Read and retry fail.
+            if (kind == 1) statusPoll(b, {"", "{}"});      // Retry unreadable.
+            if (kind == 2) statusPoll(b, {error});         // Error reply.
+            if (kind == 3) {                               // Suppressed blip.
+                b._cachedStatusJson = charging;
+                statusPoll(b, {paused, ""});
+            }
+            b._observeResumePolicy(overridden);
+            assert(b._resumeGuard.state() == State::PolicyWaiting);
+            assert(b.enqueueRequest("s_cmode", "{\"mode\":0}"));
+            assert(has(b.drain(), "interlocked"));
+            // Two new settled polls are required; one is not enough.
+            b._cachedStatusJson = paused;
+            statusPoll(b, {paused});
+            assert(b._resumeGuard.state() == State::PolicyWaiting);
+            statusPoll(b, {paused});
+            assert(b._resumeGuard.state() == State::Idle);
+        }
+        // An acknowledged STOP also needs two settled readings in a row,
+        // including when the link drops during the failed read.
+        for (bool linkLost : {false, true}) {
+            WallboxBLE b;
+            verifiedLockedStart(b);
+            assert(b.enqueueRequest("w_cha", "2"));
+            b.expect("r_dat", "null", charging);
+            b.expect("w_cha", "2", ack);
+            b.drain();
+            statusPoll(b, {paused});
+            if (linkLost) {
+                b.expect("r_dat", "null", "", [&] { b.connected = false; });
+                assert(b._readPolledStatus().status.isEmpty());
+                b.connected = true;
+            } else {
+                statusPoll(b, {"", ""});
+            }
+            statusPoll(b, {paused});
+            assert(b._resumeGuard.state() == State::Stopping);
+            statusPoll(b, {paused});
+            assert(b._resumeGuard.state() == State::Idle);
+        }
+        // A failed poll releases nothing and discards no STOP intent.
+        WallboxBLE pending;
+        startResume(pending);
+        statusPoll(pending, {"", ""});
+        assert(pending._resumeGuard.state() == State::Pending);
+        assert(pending.enqueueRequest("w_cha", "2"));
+        pending.expect("r_dat", "null", paused);
+        pending.drain();
+        assert(pending._resumeGuard.stopPending());
+        const size_t sent = pending.wire.size();
+        statusPoll(pending, {"", ""});
+        assert(pending._resumeGuard.stopPending());
+        assert(pending.wire.size() == sent + 2);  // The two reads only.
+        assert(pending.enqueueRequest("s_cmode", "{\"mode\":0}"));
+        assert(has(pending.drain(), "interlocked"));
+        WallboxBLE unsent;
+        startResume(unsent);
+        assert(unsent.enqueueRequest("w_cha", "2"));
+        unsent.expect("r_dat", "null", "");
+        unsent.drain();
+        assert(unsent._resumeGuard.state() == State::StopUnsent);
+        statusPoll(unsent, {"", ""});
+        assert(unsent._resumeGuard.state() == State::StopUnsent);
     } else if (scenario == "m3-f09-unverified-start") {
         // START dispatched, policy confirmed, never physically verified:
         // settled/duplicate/stale observations keep the unresolved protection.

@@ -364,7 +364,7 @@ private:
     const char* _positiveInterlock() const;
     bool _recentlySent(wb_stop_guard::Kind kind) const;
     wb_session_observation::CommandGate _commandGate();
-    void _reportCommandResult(const char* commandId, const String& reply, bool written);
+    void _reportCommandResult(const char* commandId, const String& reply, bool committed);
     String _sendChargeGuarded(const char* par, uint32_t timeoutMs, bool deferred = false);
     String _resumeCharging(uint32_t timeoutMs);
     String _reconcileResume();
@@ -379,6 +379,13 @@ private:
     void _invalidateChargeRequestsOnDisconnect();
     void _chargeReconnected();
     void _retainUnsentStop();
+    // One periodic r_dat read, with its retry and charging-blip debounce.
+    struct PolledStatus {
+        String status;           // reply to cache; empty if there is nothing to store
+        String observation;      // latest reply, for the session observation
+        uint64_t observedAt = 0;
+    };
+    PolledStatus _readPolledStatus();
     void _observeResume(const String& status);
     void _observeResumePolicy(const String& fresh);
     String _executePowerBoostRequest(const BleReq& req);

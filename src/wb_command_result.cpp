@@ -58,8 +58,8 @@ const char* skipReason(const String& reply) {
     return "not_sent";
 }
 
-Dispatch classify(const String& reply, bool written) {
-    if (written) {
+Dispatch classify(const String& reply, bool committed) {
+    if (committed) {
         if (wb_resume_guard::commandAccepted(reply)) return {"dispatched", nullptr};
         return {"failed", "unacknowledged"};
     }

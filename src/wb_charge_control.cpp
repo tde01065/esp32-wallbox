@@ -2,6 +2,7 @@
 #include "wb_log.h"
 #include "wb_stop_guard.h"
 
+#include <ArduinoJson.h>
 #include <cstring>
 
 namespace {
@@ -349,6 +350,70 @@ String WallboxBLE::_reconcileResume() {
     _recoveryGeneration = _executingGeneration;
     Log.println("[BLE] operator reconciliation armed; awaiting independent settled status");
     return _resumeGuard.reply();
+}
+
+// Extract r_dat.st (charger status enum) from a status JSON, or -1 if absent.
+static int statusStOf(const String& js) {
+    if (js.isEmpty()) return -1;
+    JsonDocument d;
+    if (deserializeJson(d, js) != DeserializationError::Ok) return -1;
+    JsonVariantConst st = d["r"]["st"];
+    return st.is<int>() ? st.as<int>() : -1;
+}
+
+// The read half of the periodic status poll (_pollStatus caches the result and
+// feeds it to the resume guard).
+WallboxBLE::PolledStatus WallboxBLE::_readPolledStatus() {
+    String resp = _sendCommandDirect(bapi::MET_GET_STATUS, "null", 5000);
+    if (resp.isEmpty() && isConnected()) {
+        // One retry — on a marginal BLE link (e.g. an antenna-less S3 through a
+        // charger enclosure, #20) the periodic r_dat can drop while an occasional
+        // read still gets through, leaving the status cache empty for the whole
+        // session. Cheap insurance; on a healthy link the first read succeeds.
+        delay(50);
+        resp = _sendCommandDirect(bapi::MET_GET_STATUS, "null", 5000);
+    }
+    PolledStatus poll;
+    poll.observation = resp;
+    // Receipt time of `observation`: later work in this poll (a deferred STOP)
+    // must not make the sample look newer.
+    poll.observedAt = _chargeNowMs();
+    bool storeStatus = !resp.isEmpty();
+    if (storeStatus) {
+        // Charging-blip debounce (ollitaipale #47). Plus chargers occasionally
+        // return a single transient "Waiting for Car"/"Paused" status mid-charge
+        // (a pilot/CP blip or the car's negotiation dropping for a moment). Since
+        // the status poll is every 10 s, that one anomalous read flapped the
+        // charging switch / status entity off for a full 10 s. When the status
+        // flips Charging -> not-charging, re-read ONCE immediately: if the
+        // confirm says Charging, the blip was transient -> keep the last-good
+        // charging status (skip this store). A failed/empty confirm also keeps
+        // last-good (never treat a dropped read as a stop). A confirmed
+        // not-charging is real -> store the fresh confirm. User-issued stops go
+        // through the command path, not this poll, so they are unaffected.
+        const int newSt  = statusStOf(resp);
+        const int prevSt = statusStOf(_cachedStatusJson);
+        if (prevSt == 1 && newSt != -1 && newSt != 1 && isConnected()) {
+            delay(50);
+            String confirm = _sendCommandDirect(bapi::MET_GET_STATUS, "null", 5000);
+            poll.observation = confirm;
+            poll.observedAt = _chargeNowMs();
+            const int confSt = statusStOf(confirm);
+            if (confSt == 1 || confirm.isEmpty()) {
+                storeStatus = false;   // transient blip / dropped confirm — hold last-good
+                Log.printf("[BLE] status blip suppressed (st %d->%d, confirm=%d) — kept Charging\n",
+                           prevSt, newSt, confSt);
+            } else {
+                resp = confirm;        // confirmed real transition — use freshest read
+            }
+        }
+    }
+    // A failed or suppressed poll is an unreadable observation: it resets
+    // settled evidence and revokes a reconciliation, but releases nothing and
+    // keeps a STOP intent.
+    if (storeStatus) poll.status = resp;
+    else _observeResume("");
+    return poll;
 }
 
 void WallboxBLE::_observeResume(const String& status) {
