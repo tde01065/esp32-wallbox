@@ -164,6 +164,35 @@ int runResumeScenario(const std::string& scenario) {
         assert(!wb_resume_guard::isResumeCommand("s_cmode", "{\"mode\":1}"));
         assert(!wb_resume_guard::isResumeCommand("s_cmode", "{\"mode\":false}"));
         assert(!wb_resume_guard::isResumeCommand("w_cha", "1"));
+    } else if (scenario == "m3-f09-guard") {
+        const char* automatic = "{\"r\":{\"control_mode\":0}}";
+        const char* overridden = "{\"r\":{\"control_mode\":1}}";
+        // B: verified charging, settled external stop, then the override.
+        assert(g.begin(0, true) && g.complete(ack));
+        assert(!g.observePolicy(automatic) && g.observePolicy(automatic));
+        assert(g.state() == Guard::State::PolicyWaiting);
+        assert(!g.observe(charging));
+        assert(g.state() == Guard::State::Charging);
+        assert(!g.observe(paused) && !g.observe(paused));
+        assert(g.state() == Guard::State::PolicyWaiting);
+        assert(g.observePolicy(overridden));
+        assert(g.state() == Guard::State::Idle);
+        assert(g.startAction(true) == Guard::StartAction::Resume);
+        // A: identical readings without verified charging stay unresolved.
+        Guard a;
+        assert(a.begin(0, true) && a.complete(ack));
+        assert(!a.observePolicy(automatic) && a.observePolicy(automatic));
+        assert(!a.observe(paused) && !a.observe(paused));
+        assert(a.observePolicy(overridden));
+        assert(a.state() == Guard::State::Unresolved);
+        a.tick(UINT32_MAX);
+        assert(a.blocksStart());
+        // A new START discards the previous lifecycle's verification.
+        assert(g.begin(1000, true) && g.complete(ack));
+        assert(!g.observePolicy(automatic) && g.observePolicy(automatic));
+        assert(!g.observe(paused) && !g.observe(paused));
+        assert(g.observePolicy(overridden));
+        assert(g.state() == Guard::State::Unresolved);
     } else {
         return 2;
     }

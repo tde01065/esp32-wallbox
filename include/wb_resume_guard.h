@@ -61,6 +61,8 @@ private:
     bool _acknowledged = false;
     bool _policyCleared = false;
     uint8_t _policySamples = 0;
+    // Fresh status confirmed charging since this START began (reset by begin).
+    bool _chargingVerified = false;
 };
 
 }  // namespace wb_resume_guard

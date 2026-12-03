@@ -59,7 +59,9 @@ uses the real guard and ArduinoJson. Scenarios cover a 59-second delayed resume,
 duplicate ON/resume commands after the override clears, stop during pending
 resume, rejected/lost/invalid acknowledgments, unresolved transitions (including
 clock wrap), failed stops, queue-admission planning without side effects, and
-ordinary MAX/Plus start/stop plans.
+ordinary MAX/Plus start/stop plans. The `m3-f09-*` scenarios replay the
+commissioned M3-F09 sequence (verified locked START, app STOP, override) with
+status, power and policy readings arriving in different orders.
 
 It also compiles the production `src/wb_charge_control.cpp` unchanged: actual
 queue admission, cancellation generation, request execution, preflight reads,

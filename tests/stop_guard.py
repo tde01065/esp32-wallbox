@@ -222,6 +222,23 @@ class TestStopGuard(unittest.TestCase):
                     f"{scenario} failed:\n{result.stdout}{result.stderr}",
                 )
 
+    def test_m3_f09_verified_external_stop(self):
+        # Commissioned 2026-12-02: verified locked START, app STOP, override.
+        for scenario in (
+            "m3-f09-guard", "m3-f09-verified-external-stop",
+            "m3-f09-unsettled-stop", "m3-f09-unverified-start",
+            "m3-f09-disconnect-ambiguous-start", "m3-f09-stop-priority",
+        ):
+            with self.subTest(scenario=scenario):
+                result = subprocess.run(
+                    [str(self.binary), scenario], capture_output=True,
+                    text=True, timeout=10,
+                )
+                self.assertEqual(
+                    result.returncode, 0,
+                    f"{scenario} failed:\n{result.stdout}{result.stderr}",
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
