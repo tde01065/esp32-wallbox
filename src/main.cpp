@@ -45,16 +45,20 @@ static bool sessionMqttConnected = false;
 static uint64_t sessionPublishedSequence = 0;
 static char sessionBootId[33] = {};
 
+// Called before the MQTT loop too, so a command result never precedes the id.
+static void ensureSessionBootId() {
+    if (sessionBootId[0]) return;
+    snprintf(sessionBootId, sizeof(sessionBootId), "%08lx%08lx%08lx%08lx",
+             (unsigned long)esp_random(), (unsigned long)esp_random(),
+             (unsigned long)esp_random(), (unsigned long)esp_random());
+    wallboxBLE.setSessionBootId(sessionBootId);
+}
+
 static void publishSessionObservation() {
     const bool connected = wallboxMQTT.isConnected();
     if (!connected) {
         sessionMqttConnected = false;
         return;
-    }
-    if (!sessionBootId[0]) {
-        snprintf(sessionBootId, sizeof(sessionBootId), "%08lx%08lx%08lx%08lx",
-                 (unsigned long)esp_random(), (unsigned long)esp_random(),
-                 (unsigned long)esp_random(), (unsigned long)esp_random());
     }
     wb_session_observation::Snapshot s;
     if (!sessionMqttConnected) {
@@ -648,6 +652,7 @@ void loop() {
     wb_net::tick();
 
     // Run MQTT loop
+    ensureSessionBootId();
     wallboxMQTT.loop();
     publishSessionObservation();
     // Tell the BLE task whether to queue responses for MQTT publish. When MQTT is

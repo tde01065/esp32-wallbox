@@ -1,8 +1,10 @@
 #pragma once
 #include <Arduino.h>
 #include "bapi.h"
+#include "wb_command_result.h"
 #include "wb_power_boost.h"
 #include "wb_resume_guard.h"
+#include "wb_session_observation.h"
 #include "wb_stop_guard.h"
 
 #include <cassert>
@@ -26,6 +28,7 @@ inline void xSemaphoreGive(SemaphoreHandle_t mutex) { mutex->unlock(); }
 extern uint64_t nativeNow;
 inline uint32_t millis() { return static_cast<uint32_t>(nativeNow); }
 inline void vTaskDelay(uint32_t ms) { nativeNow += ms; }
+inline void delay(uint32_t ms) { nativeNow += ms; }
 
 class WallboxBLE;
 int xQueueSend(WallboxBLE* queue, const void* req, uint32_t);
@@ -40,6 +43,7 @@ public:
         uint32_t reqId;
         char met[16];
         char par[192];
+        char commandId[wb_command_result::kMaxIdLength + 1];
         ReplyMode replyMode;
         TaskHandle_t waiter;
         uint64_t enqueuedAt;
@@ -50,11 +54,35 @@ public:
     };
     uint32_t enqueueRequest(const char* met, const char* par = "null",
                            ReplyMode mode = ReplyMode::FIRE_AND_FORGET,
-                           TaskHandle_t waiter = nullptr, uint32_t timeout = 0);
+                           TaskHandle_t waiter = nullptr, uint32_t timeout = 0,
+                           const char* commandId = nullptr);
+    String _runChargeRequest(const BleReq& req, uint32_t timeoutMs);
+    const char* _positiveInterlock() const;
+    bool _recentlySent(wb_stop_guard::Kind kind) const;
+    wb_session_observation::CommandGate _commandGate();
+    void _reportCommandResult(const char* commandId, const String& reply, bool committed);
+    String commandResultJson(const char* commandId, const char* result, const char* reason);
+    void setSessionBootId(const char* bootId);
+    bool copySessionObservation(wb_session_observation::Snapshot& out);
+    bool invalidateSessionObservation(wb_session_observation::Snapshot& out);
+    void _observeSessionLink();
+    void _observeSessionStatus(const String& status, uint64_t sampledAt);
+    void _observeSessionLock(const String& realtime);
+    void _refreshSessionObservation();
+    wb_session_observation::Tracker _sessionObservation;
+    char _sessionBootId[33] = {};
+    uint32_t _statusPollMs = 10000;
     String _executeChargeRequest(const BleReq& req, uint32_t timeoutMs);
     String _sendChargeGuarded(const char* par, uint32_t timeoutMs, bool deferred = false);
     String _resumeCharging(uint32_t timeoutMs);
     String _reconcileResume();
+    struct PolledStatus {
+        String status;
+        String observation;
+        uint64_t observedAt = 0;
+    };
+    PolledStatus _readPolledStatus();
+    String _cachedStatusJson;
     void _observeResume(const String& status);
     void _observeResumePolicy(const String& fresh);
     void _reportResumeState(bool force = false);
@@ -114,9 +142,9 @@ public:
     bool _isZentri = false;
     String _chgProject = "pulsar-max";
     uint32_t _lastStopSentMs = 0;
-    uint32_t _lastStartSentMs = 0;
+    std::atomic<uint32_t> _lastStartSentMs{0};
     bool _lastStopSentValid = false;
-    bool _lastStartSentValid = false;
+    std::atomic<bool> _lastStartSentValid{false};
     uint32_t _lastStatusPoll = 0;
     bool _mqttPubEnabled = false;
     std::mutex cache;

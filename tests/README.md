@@ -2,8 +2,8 @@
 
 ## Offline communication regression tests
 
-`python -m unittest tests.stop_guard tests.communication_guard tests.power_boost -v` runs every
-native suite without a broker, gateway or charger. The communication tests
+`python -m unittest tests.stop_guard tests.communication_guard tests.power_boost tests.session_readiness -v`
+runs every native suite without a broker, gateway or charger. The communication tests
 compile production `bapi.cpp` and `wb_mqtt_transport.h`, using the existing
 ArduinoJson and PubSubClient dependencies and minimal host Arduino/socket shims.
 They do not install dependencies or modify the libraries.
@@ -26,6 +26,12 @@ simulated, as is NimBLE in the charge-orchestration tests. Broker ACLs, charger
 response-ID compatibility and physical completion still require supervised
 hardware checks. Other Python modules below target a live gateway and are not
 part of the offline/native command.
+
+Session-readiness cases also run the production charging-topic routing
+(`wb_charging_command.cpp`) and the read half of the status poll. Not covered
+natively: the topic dispatch and PubSubClient publication in `wb_mqtt.cpp`, the
+pending-publication ring, delivery order at a broker, and the caching and
+normalisation half of `_pollStatus`.
 
 ## Offline stop-guard regression tests
 

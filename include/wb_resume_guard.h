@@ -38,6 +38,9 @@ public:
     // Explicit operator reconciliation, never an automatic timeout fallback.
     bool reconcile(const String& fresh, uint32_t now);
     void revokeReconciliation();
+    // BLE loss: settled samples from before the gap are not consecutive with
+    // later ones. State, verification, STOP intent and latches are kept.
+    void discardSettledEvidence() { _settledSamples = 0; }
     // Returns true only when a deferred stop can be considered by the normal
     // fresh-state stop guard. st 2 is started, but is NOT confirmed charging.
     bool observe(const String& status, bool legacy = false);

@@ -49,6 +49,10 @@ class TestStopGuard(unittest.TestCase):
             str(ROOT / "src" / "wb_resume_guard.cpp"),
             str(ROOT / "src" / "wb_cmd.cpp"),
             str(ROOT / "src" / "wb_charge_control.cpp"),
+            str(ROOT / "src" / "wb_power_boost.cpp"),
+            str(ROOT / "src" / "wb_session_observation.cpp"),
+            str(ROOT / "src" / "wb_session_control.cpp"),
+            str(ROOT / "src" / "wb_command_result.cpp"),
             str(ROOT / "tests" / "native" / "stop_guard_main.cpp"),
             str(ROOT / "tests" / "native" / "resume_guard_main.cpp"),
             str(ROOT / "tests" / "native" / "charge_control_main.cpp"),
@@ -228,6 +232,7 @@ class TestStopGuard(unittest.TestCase):
             "m3-f09-guard", "m3-f09-verified-external-stop",
             "m3-f09-unsettled-stop", "m3-f09-unverified-start",
             "m3-f09-disconnect-ambiguous-start", "m3-f09-stop-priority",
+            "m3-f09-failed-poll", "m3-f09-disconnect-evidence",
         ):
             with self.subTest(scenario=scenario):
                 result = subprocess.run(

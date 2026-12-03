@@ -47,7 +47,8 @@ class TestCommunicationGuard(unittest.TestCase):
                    sorted((ROOT / ".pio" / "libdeps").glob("*/ArduinoJson/src")))
         self.assertTrue(headers, "Existing ArduinoJson dependency required")
         self.compile_run(
-            ["src/wb_session_observation.cpp", "tests/native/session_observation_main.cpp"],
+            ["src/wb_session_observation.cpp", "src/wb_stop_guard.cpp",
+             "src/wb_resume_guard.cpp", "tests/native/session_observation_main.cpp"],
             [ROOT / "tests/native", ROOT / "include", headers[0]],
         )
 

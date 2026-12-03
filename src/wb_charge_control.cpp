@@ -2,6 +2,7 @@
 #include "wb_log.h"
 #include "wb_stop_guard.h"
 
+#include <ArduinoJson.h>
 #include <cstring>
 
 namespace {
@@ -15,7 +16,7 @@ const char* expiredReply() {
 
 uint32_t WallboxBLE::enqueueRequest(const char* met, const char* par,
                                     ReplyMode replyMode, TaskHandle_t waiter,
-                                    uint32_t bapiTimeoutMs) {
+                                    uint32_t bapiTimeoutMs, const char* commandId) {
     if (!_reqQueue || !met || !_reqAdmissionMutex) {
         Log.println("[BLE] enqueueRequest: queue/admission not initialized");
         return 0;
@@ -30,6 +31,7 @@ uint32_t WallboxBLE::enqueueRequest(const char* met, const char* par,
     } while (req.reqId == 0);
     strncpy(req.met, met, sizeof(req.met) - 1);
     if (par) strncpy(req.par, par, sizeof(req.par) - 1);
+    if (commandId) strncpy(req.commandId, commandId, sizeof(req.commandId) - 1);
     req.replyMode = replyMode;
     req.waiter = waiter;
     req.enqueuedAt = _chargeNowMs();
@@ -46,9 +48,7 @@ uint32_t WallboxBLE::enqueueRequest(const char* met, const char* par,
     }
     req.chargeGeneration = _chargeGeneration.load() + (barrier ? 1 : 0);
     req.stopDeferred = stop && !isConnected();
-    req.blockedPositive = positive && (_resumeGuard.blocksStart() ||
-        _resumeGuard.state() == wb_resume_guard::Guard::State::Charging ||
-        _priorityStopPending || _priorityStopInFlight);
+    req.blockedPositive = positive && _positiveInterlock() != nullptr;
     bool queued;
     if (stop) {
         // Even a duplicate STOP cancels older positive requests. Keep the
@@ -72,6 +72,27 @@ uint32_t WallboxBLE::enqueueRequest(const char* met, const char* par,
         return 0;
     }
     return req.reqId;
+}
+
+// Shared by queue admission and advisory readiness; caller holds the
+// admission lock.
+const char* WallboxBLE::_positiveInterlock() const {
+    const auto state = _resumeGuard.state();
+    if (_resumeGuard.recoveryRequired() ||
+        state == wb_resume_guard::Guard::State::RecoveryRequired) return "recovery_required";
+    if (_priorityStopPending || _priorityStopInFlight || _resumeGuard.stopPending() ||
+        state == wb_resume_guard::Guard::State::StopUnsent) return "stop_pending";
+    if (_resumeGuard.blocksStart() ||
+        state == wb_resume_guard::Guard::State::Charging) return "interlock";
+    return nullptr;
+}
+
+bool WallboxBLE::_recentlySent(wb_stop_guard::Kind kind) const {
+    const bool stop = kind == wb_stop_guard::Kind::Stop;
+    const bool valid = stop ? _lastStopSentValid : static_cast<bool>(_lastStartSentValid);
+    const uint32_t last = stop ? _lastStopSentMs : static_cast<uint32_t>(_lastStartSentMs);
+    return valid && (millis() - last) <
+        (stop ? wb_stop_guard::kRecentMs : wb_stop_guard::kRecentStartMs);
 }
 
 bool WallboxBLE::_takeNextRequest(BleReq& req) {
@@ -100,6 +121,7 @@ void WallboxBLE::_invalidateChargeRequestsOnDisconnect() {
     if (!_chargeLinkInvalidated) {
         ++_chargeGeneration;
         _chargeLinkInvalidated = true;
+        _resumeGuard.discardSettledEvidence();
         if (_priorityStopPending) _priorityStop.stopDeferred = true;
     }
     xSemaphoreGive(_reqAdmissionMutex);
@@ -138,6 +160,12 @@ void WallboxBLE::_chargeReconnected() {
 }
 
 String WallboxBLE::_executeChargeRequest(const BleReq& req, uint32_t timeoutMs) {
+    const String resp = _runChargeRequest(req, timeoutMs);
+    if (req.commandId[0]) _reportCommandResult(req.commandId, resp, _chargeWriteCommitted);
+    return resp;
+}
+
+String WallboxBLE::_runChargeRequest(const BleReq& req, uint32_t timeoutMs) {
     xSemaphoreTake(_reqAdmissionMutex, portMAX_DELAY);
     _executingGeneration = req.chargeGeneration;
     _executingEnqueuedAt = req.enqueuedAt;
@@ -241,11 +269,7 @@ String WallboxBLE::_sendChargeGuarded(const char* par, uint32_t timeoutMs, bool 
             _stopAwaitingReconnect = false;
         _resumeGuard.requestStop(millis());
     }
-    const uint32_t last = kind == wb_stop_guard::Kind::Stop ? _lastStopSentMs : _lastStartSentMs;
-    const uint32_t win = kind == wb_stop_guard::Kind::Stop ? wb_stop_guard::kRecentMs
-                                                          : wb_stop_guard::kRecentStartMs;
-    const bool lastValid = kind == wb_stop_guard::Kind::Stop ? _lastStopSentValid : _lastStartSentValid;
-    const bool recent = lastValid && (millis() - last) < win;
+    const bool recent = _recentlySent(kind);
     const bool legacy = _isZentri && _chgProject.length() == 0;
     if (kind == wb_stop_guard::Kind::Stop && deferred && legacy) {
         _resumeGuard.stopUnconfirmed(millis());
@@ -327,6 +351,70 @@ String WallboxBLE::_reconcileResume() {
     _recoveryGeneration = _executingGeneration;
     Log.println("[BLE] operator reconciliation armed; awaiting independent settled status");
     return _resumeGuard.reply();
+}
+
+// Extract r_dat.st (charger status enum) from a status JSON, or -1 if absent.
+static int statusStOf(const String& js) {
+    if (js.isEmpty()) return -1;
+    JsonDocument d;
+    if (deserializeJson(d, js) != DeserializationError::Ok) return -1;
+    JsonVariantConst st = d["r"]["st"];
+    return st.is<int>() ? st.as<int>() : -1;
+}
+
+// The read half of the periodic status poll (_pollStatus caches the result and
+// feeds it to the resume guard).
+WallboxBLE::PolledStatus WallboxBLE::_readPolledStatus() {
+    String resp = _sendCommandDirect(bapi::MET_GET_STATUS, "null", 5000);
+    if (resp.isEmpty() && isConnected()) {
+        // One retry — on a marginal BLE link (e.g. an antenna-less S3 through a
+        // charger enclosure, #20) the periodic r_dat can drop while an occasional
+        // read still gets through, leaving the status cache empty for the whole
+        // session. Cheap insurance; on a healthy link the first read succeeds.
+        delay(50);
+        resp = _sendCommandDirect(bapi::MET_GET_STATUS, "null", 5000);
+    }
+    PolledStatus poll;
+    poll.observation = resp;
+    // Receipt time of `observation`: later work in this poll (a deferred STOP)
+    // must not make the sample look newer.
+    poll.observedAt = _chargeNowMs();
+    bool storeStatus = !resp.isEmpty();
+    if (storeStatus) {
+        // Charging-blip debounce (ollitaipale #47). Plus chargers occasionally
+        // return a single transient "Waiting for Car"/"Paused" status mid-charge
+        // (a pilot/CP blip or the car's negotiation dropping for a moment). Since
+        // the status poll is every 10 s, that one anomalous read flapped the
+        // charging switch / status entity off for a full 10 s. When the status
+        // flips Charging -> not-charging, re-read ONCE immediately: if the
+        // confirm says Charging, the blip was transient -> keep the last-good
+        // charging status (skip this store). A failed/empty confirm also keeps
+        // last-good (never treat a dropped read as a stop). A confirmed
+        // not-charging is real -> store the fresh confirm. User-issued stops go
+        // through the command path, not this poll, so they are unaffected.
+        const int newSt  = statusStOf(resp);
+        const int prevSt = statusStOf(_cachedStatusJson);
+        if (prevSt == 1 && newSt != -1 && newSt != 1 && isConnected()) {
+            delay(50);
+            String confirm = _sendCommandDirect(bapi::MET_GET_STATUS, "null", 5000);
+            poll.observation = confirm;
+            poll.observedAt = _chargeNowMs();
+            const int confSt = statusStOf(confirm);
+            if (confSt == 1 || confirm.isEmpty()) {
+                storeStatus = false;   // transient blip / dropped confirm — hold last-good
+                Log.printf("[BLE] status blip suppressed (st %d->%d, confirm=%d) — kept Charging\n",
+                           prevSt, newSt, confSt);
+            } else {
+                resp = confirm;        // confirmed real transition — use freshest read
+            }
+        }
+    }
+    // A failed or suppressed poll is an unreadable observation: it resets
+    // settled evidence and revokes a reconciliation, but releases nothing and
+    // keeps a STOP intent.
+    if (storeStatus) poll.status = resp;
+    else _observeResume("");
+    return poll;
 }
 
 void WallboxBLE::_observeResume(const String& status) {
