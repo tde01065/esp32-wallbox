@@ -837,7 +837,7 @@ String wb_buildStatusJson() {
         json += sc >= 0 ? (",\"chg_sessions\":" + String((int)sc))
                         : ",\"chg_sessions\":null";
     }
-    json += ",\"chg_power_boost\":" + String((int)wallboxBLE.chargerPowerBoost());
+    json += wallboxBLE.powerBoostStatusFields();
     json += ",\"chg_lock_state\":" + String((int)wallboxBLE.chargerLockState());
     json += ",\"chg_net_ssid\":\"" + wb_jsonEsc(wallboxBLE.chargerNetworkSsid()) + "\"";
     json += ",\"chg_net_ip\":\"" + wb_jsonEsc(wallboxBLE.chargerNetworkIp()) + "\"";
@@ -3312,7 +3312,7 @@ function loadGW(){return fetch('/api/status').then(function(r){return r.json()})
   // Operation
   s='';
   if(d.chg_sessions>=0)s+=row('Total Sessions',d.chg_sessions);
-  if(d.chg_power_boost>=0)s+=row('Power Boost',d.chg_power_boost+' A');
+  if(d.chg_power_boost_state)s+=row('Power Boost',d.chg_power_boost_state==='enabled'?'Enabled, '+d.chg_power_boost+' A':d.chg_power_boost_state==='disabled'?'Disabled ('+d.chg_power_boost+' A configured)':'Unknown');
   if(d.chg_lock_state>=0)s+=row('Lock',d.chg_lock_state===1?'Locked':'Unlocked');
   if(d.chg_grounding)s+=row('Grounding',d.chg_grounding);
   if(s){c+=_sect('Operation')+s}

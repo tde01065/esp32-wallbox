@@ -1,6 +1,7 @@
 #pragma once
 #include <Arduino.h>
 #include "bapi.h"
+#include "wb_power_boost.h"
 #include "wb_resume_guard.h"
 #include "wb_stop_guard.h"
 
@@ -68,6 +69,11 @@ public:
     void _invalidateChargeRequestsOnDisconnect();
     void _chargeReconnected();
     void _retainUnsentStop();
+    wb_power_boost::Sample powerBoost();
+    String powerBoostStatusFields();
+    String _executePowerBoostRequest(const BleReq& req);
+    wb_power_boost::Sample _readPowerBoost();
+    void _storePowerBoost(const wb_power_boost::Sample& sample);
 
     bool connected = true;
     bool isConnected() const { return connected; }
@@ -113,6 +119,10 @@ public:
     bool _lastStartSentValid = false;
     uint32_t _lastStatusPoll = 0;
     bool _mqttPubEnabled = false;
+    std::mutex cache;
+    SemaphoreHandle_t _cacheMutex = &cache;
+    wb_power_boost::Sample _powerBoostSample;
+    std::atomic<uint32_t> _bleLinkSerial{1};
 
     struct ExpectedIO {
         String met;

@@ -156,7 +156,7 @@ Wallbox app. Raw MQTT path `wallbox/<device-id>/bapi`, e.g.
 - Not yet verified: that re-enabled DLM actually limits current under
   charging load.
 
-The gateway currently reads `r_hsh` only at BLE (re)connect into
-`chg_power_boost` (`-1` = unknown), and `cmd/power_boost` forwards the raw
-payload to `w_hsh`. See [ADR 0001](adr/0001-energy-manager-integration.md)
-for the planned typed control and fallback.
+The gateway uses this only through typed `cmd/power_boost`
+`read`/`enable`/`disable`, which preserves the limit and verifies by fresh
+readback; see the README "Power Boost (DLM) control" section. The fallback is
+planned in [ADR 0001](adr/0001-energy-manager-integration.md).

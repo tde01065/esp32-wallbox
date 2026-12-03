@@ -77,7 +77,7 @@ static const char* kTzOptions[]   = {
 // Total number of discovery entities the state machine publishes.
 // Keep in sync with the cases in tickDiscovery(). Bumping this requires
 // adding a new case and renumbering nothing — cases are dense 0..N-1.
-static const size_t kDiscoveryCount = 76;  // +next_scheduled_charge +plug_reminder (#127) +last_burst_energy +charge_log_count (#141) +per-phase grid power L1/L2/L3 +meter total energy (EM340) +chip_temp (#162) -green_energy (v3.2.0: r_dat.gen is the override flag, not energy)
+static const size_t kDiscoveryCount = 77;  // +chg_power_boost_state +next_scheduled_charge +plug_reminder (#127) +last_burst_energy +charge_log_count (#141) +per-phase grid power L1/L2/L3 +meter total energy (EM340) +chip_temp (#162) -green_energy (v3.2.0: r_dat.gen is the override flag, not energy)
 
 // ---------------------------------------------------------------------
 // 3.0 task #77: table-driven HA discovery.
@@ -692,6 +692,30 @@ void WallboxMQTT::_handleCommand(const char* subtopic, const char* payload) {
     chargeAction.toLowerCase();
     const bool stop = sub == "charging" &&
         (chargeAction == "stop" || chargeAction == "pause" || chargeAction == "2");
+    if (sub == "power_boost") {
+        // Typed only: read | enable | disable. Numeric/raw payloads are no
+        // longer forwarded to w_hsh (use <base>/bapi for raw diagnostics).
+        // The BLE task replies on response/power_boost (wb_power_boost.h).
+        wb_power_boost::Request request;
+        if (!wb_power_boost::parseRequest(payload, request)) {
+            Log.printf("[CMD] Power Boost: rejected payload '%s'\n", payload);
+            wallboxMQTT.publishResponse("power_boost",
+                wb_power_boost::rejectionJson(nullptr, "invalid_payload"));
+            return;
+        }
+        const char* name = wb_power_boost::requestName(request);
+        if (!wallboxBLE.isConnected()) {
+            wallboxMQTT.publishResponse("power_boost",
+                wb_power_boost::rejectionJson(name, "ble_disconnected"));
+            return;
+        }
+        if (wallboxBLE.enqueueRequest(wb_power_boost::kQueueMethod, name,
+                WallboxBLE::ReplyMode::MQTT_PUBLISH) == 0) {
+            wallboxMQTT.publishResponse("power_boost",
+                wb_power_boost::rejectionJson(name, "busy"));
+        }
+        return;
+    }
     if (!wallboxBLE.isConnected() && !stop) {
         Log.println("[MQTT] BLE not connected, ignoring command");
         if (sub == "charging" || sub == "resume_schedule" || sub == "recover_resume")
@@ -769,9 +793,6 @@ void WallboxMQTT::_handleCommand(const char* subtopic, const char* payload) {
 
     } else if (sub == "schedule") {
         wallboxBLE.enqueueRequest(bapi::MET_SET_SCHEDULE, payload);
-
-    } else if (sub == "power_boost") {
-        wallboxBLE.enqueueRequest(bapi::MET_SET_POWER_BOOST, payload);
 
     } else if (sub == "halo") {
         // The HA "Halo LED" select sends a coarse level string
@@ -1407,7 +1428,10 @@ const DiscoveryEntry kEntries[] = {
                TopicSlot::NONE, 0,0,0, nullptr, nullptr, nullptr, nullptr, 0 },
 
     /* 41 */ { EntityKind::SENSOR, "chg_power_boost", "Power Boost Limit", "mdi:home-lightning-bolt-outline",
-               TopicSlot::GATEWAY, "{{ value_json.chg_power_boost | default(0) }}",
+               // Configured limit (amps); None (unknown) when not freshly read on
+               // this BLE connection. No longer signed: see chg_power_boost_state.
+               TopicSlot::GATEWAY,
+               "{% if value_json.chg_power_boost is number %}{{ value_json.chg_power_boost }}{% else %}None{% endif %}",
                "A", "current", "measurement", nullptr,
                TopicSlot::NONE, 0,0,0, nullptr, nullptr, nullptr, nullptr, 0 },
 
@@ -1593,6 +1617,14 @@ const DiscoveryEntry kEntries[] = {
                TopicSlot::GATEWAY,
                "{{ value_json.charge_log_count | default(0) }}",
                nullptr, nullptr, "measurement", "diagnostic",
+               TopicSlot::NONE, 0,0,0, nullptr, nullptr, nullptr, nullptr, 0 },
+
+    // Power Boost (DLM) activation from a fresh r_hsh read on the current BLE
+    // connection: enabled / disabled, or None (HA unknown) when not known.
+    /* 68 */ { EntityKind::SENSOR, "chg_power_boost_state", "Power Boost", "mdi:home-lightning-bolt",
+               TopicSlot::GATEWAY,
+               "{% if value_json.chg_power_boost_state in ['enabled', 'disabled'] %}{{ value_json.chg_power_boost_state }}{% else %}None{% endif %}",
+               nullptr, nullptr, nullptr, nullptr,
                TopicSlot::NONE, 0,0,0, nullptr, nullptr, nullptr, nullptr, 0 },
 };
 
