@@ -3,6 +3,12 @@
 // bounded sequence: fresh r_hsh read, at most one w_hsh write that keeps the
 // configured limit and flips only the sign, then a fresh r_hsh readback.
 // No retries. See docs/CHARGER_QUIRKS.md §7.
+//
+// STOP priority: a STOP admitted during the sequence cannot interrupt the BAPI
+// call already in flight (_sendCommandDirect waits up to kBapiTimeoutMs for
+// its reply; the BLE task is the only caller, so its mutex is uncontended).
+// The pending STOP is checked before each later call and the sequence ends
+// there, so the STOP waits for at most ONE Power Boost BAPI call.
 #include "wb_ble.h"
 #include "wb_log.h"
 
@@ -51,6 +57,9 @@ String WallboxBLE::_executePowerBoostRequest(const BleReq& req) {
     if (!wb_power_boost::parseRequest(req.par, request))
         return wb_power_boost::rejectionJson(nullptr, "invalid_payload");
 
+    if (_priorityStopPending.load())   // admitted after this request was claimed
+        return wb_power_boost::resultJson(request, {Outcome::Preempted, "stop_pending"}, 0,
+                                          Sample(), _chargeNowMs());
     const Sample before = _readPowerBoost();
     if (!before.known())
         return wb_power_boost::resultJson(request, {Outcome::ReadFailed, before.error}, 0,
@@ -62,7 +71,7 @@ String WallboxBLE::_executePowerBoostRequest(const BleReq& req) {
     if (value == 0)
         return wb_power_boost::resultJson(request, {Outcome::Unchanged, nullptr}, 0,
                                           before, _chargeNowMs());
-    // A STOP always goes first; never hold it behind a configuration write.
+    // A STOP admitted during the read goes next; no write behind it.
     if (_priorityStopPending.load())
         return wb_power_boost::resultJson(request, {Outcome::Preempted, "stop_pending"}, 0,
                                           before, _chargeNowMs());
@@ -88,7 +97,7 @@ String WallboxBLE::_executePowerBoostRequest(const BleReq& req) {
     } else {
         after = _readPowerBoost();
     }
-    const Result result = wb_power_boost::verify(request, ack, after, sentAt, before.link);
+    const Result result = wb_power_boost::verify(value, ack, after, sentAt, before.link);
     Log.printf("[BLE] Power Boost %s: wrote %s, ack=%d, result=%d\n",
                wb_power_boost::requestName(request), par, ack ? 1 : 0, (int)result.outcome);
     return wb_power_boost::resultJson(request, result, value, after, _chargeNowMs());

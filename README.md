@@ -430,19 +430,32 @@ without BLE traffic. Raw writes remain possible only through the unchanged
 diagnostic `<base>/bapi` topic. There is no current-limit setting: the gateway
 never chooses the limit.
 
-Each accepted request runs once, in the existing BLE queue, behind any
-pending STOP:
+Each accepted request runs once, in the existing BLE queue:
 
 1. Fresh `r_hsh` read. On the verified charger the sign is the activation and
    the magnitude the configured limit (`16` enabled, `-16` disabled;
    [`CHARGER_QUIRKS.md` §7](docs/CHARGER_QUIRKS.md#7-power-boost--dlm-r_hsh--w_hsh)).
    Only an integer with magnitude 6–100 A and no `error` is a known state.
+   These are parser plausibility bounds, not verified charger limits: only
+   16 A is physically verified, 6 A is the charging minimum and 100 A leaves
+   room above a 63 A reading reported elsewhere. Anything else (including 0)
+   is `unknown` with `out_of_range`; it is never clamped.
 2. `enable`/`disable` only: if the fresh read already matches, nothing is
    written. Otherwise one `w_hsh` with the same limit and the requested sign
    (`16` or `-16` above). Never 0, never a value from an older read.
-3. Fresh `r_hsh` readback on the same BLE connection, after the write.
+3. Fresh `r_hsh` readback on the same BLE connection, after the write. It
+   must show the requested activation **and exactly the written limit**.
+   Otherwise the observed state is reported and nothing more is written.
 
-Each BAPI call waits at most 2 s; there are no retries. The reply is a
+Each BAPI call waits at most 2 s; there are no retries.
+
+**STOP latency.** A STOP takes priority in the queue, but it cannot interrupt
+a BAPI call that is already in flight. The sequence checks for a pending STOP
+before each of its BAPI calls and ends there (`preempted`, or `unconfirmed`
+with `stop_pending` after a write). A STOP therefore waits for at most one
+Power Boost BAPI call: its BLE write plus up to 2 s for the reply. This is the
+same kind of wait as any other queued request (raw `bapi` calls wait up to
+5 s by default). The reply is a
 non-retained JSON on `<base>/response/power_boost`:
 
 ```json
@@ -458,12 +471,12 @@ non-retained JSON on `<base>/response/power_boost`:
 | `read_failed` | first read missing, malformed, error or out of range | no |
 | `preempted` | STOP pending (`stop_pending`) or BLE lost (`link_lost`) before the write | no |
 | `write_failed` | write reply missing or not `r:0`; `power_boost` shows the readback | maybe |
-| `unconfirmed` | write `r:0` but readback missing, stale, mismatched or skipped for a STOP | maybe |
+| `unconfirmed` | write `r:0` but readback missing, stale, with another activation or limit, or skipped for a STOP | maybe |
 | `rejected` | `invalid_payload`, `ble_disconnected` or `busy` (queue full); `power_boost` is null | no |
 
 Only `verified`, `unchanged` and `observed` are evidence of the configuration.
 `reason` names the failure (`no_response`, `malformed`, `error_response`,
-`out_of_range`, `write_not_acknowledged`, `readback_mismatch`,
+`out_of_range`, `write_not_acknowledged`, `readback_mismatch`, `limit_mismatch`,
 `stale_readback`, `link_lost`, `stop_pending`). After `write_failed` or
 `unconfirmed` the charger may or may not have changed: send `read`, or check
 the Wallbox app. MQTT is QoS 0, so a missing reply means unknown.
@@ -488,7 +501,12 @@ app is seen only at the next read; use `age_ms` to judge freshness.
 is now the unsigned configured limit or `null`. The HA "Power Boost Limit"
 sensor shows unknown instead of `-1`/`0`, and a new "Power Boost" sensor shows
 `enabled`/`disabled`. A consumer that sent numbers to `cmd/power_boost` now
-gets `rejected`/`invalid_payload` and must use `enable`/`disable`.
+gets `rejected`/`invalid_payload` and must use `enable`/`disable`. Known
+consumers: the HACS integration's disabled-by-default "Power Boost limit"
+diagnostic sensor reads `chg_power_boost` from `/api/status` (null becomes
+unknown; a disabled charger now shows the limit instead of a negative value).
+No Home Assistant package, template or automation used `chg_power_boost` or
+`cmd/power_boost` when this changed.
 
 Verified physically only on a Pulsar MAX Pro, firmware 6.14.7, with raw BAPI
 commands. The typed sequence itself has not yet run on hardware, and other

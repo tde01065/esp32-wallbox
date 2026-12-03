@@ -8,6 +8,7 @@
 #include "wb_power_boost.h"
 
 #include <cassert>
+#include <climits>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -58,6 +59,21 @@ void readsAndMalformed() {
                               "{\"error\":{\"code\":1,\"message\":\"No dispatch method found\"}}",
                               "{\"error\":\"x\",\"r\":-16}", "{\"error\":0,\"r\":16}"})
         expectUnknown(reply);
+    // Signed range boundaries: checked before any negation (INT_MIN is UB).
+    char reply[48];
+    for (const long long value : {(long long)INT_MIN, (long long)INT_MIN + 1, -101LL, -5LL,
+                                  0LL, 5LL, 101LL, (long long)INT_MAX - 1, (long long)INT_MAX,
+                                  (long long)INT_MAX + 1, (long long)INT_MIN - 1}) {
+        std::snprintf(reply, sizeof(reply), "{\"r\":%lld}", value);
+        expectUnknown(reply);
+    }
+    for (const int value : {6, 100, -6, -100, 63, -63}) {
+        std::snprintf(reply, sizeof(reply), "{\"r\":%d}", value);
+        s = parseRead(reply, 1, 1);
+        assert(s.known() && s.limitA == (value > 0 ? value : -value));   // exact, unclamped
+        assert((s.activation == Activation::Enabled) == (value > 0));
+    }
+    assert(std::strcmp(parseRead("{\"r\":-2147483648}", 1, 1).error, "out_of_range") == 0);
     assert(std::strcmp(parseRead("", 1, 1).error, "no_response") == 0);
     assert(std::strcmp(parseRead("{\"r\":0}", 1, 1).error, "out_of_range") == 0);
     assert(std::strcmp(parseRead("{\"error\":{},\"r\":16}", 1, 1).error, "error_response") == 0);
@@ -97,15 +113,28 @@ void planning() {
 
 void staleAndCurrent() {
     const Sample after = parseRead(enabled16, 100, 2);
-    assert(verify(Request::Enable, true, after, 100, 2).outcome == Outcome::Verified);
-    Result r = verify(Request::Enable, true, after, 101, 2);   // read before the write
+    assert(verify(16, true, after, 100, 2).outcome == Outcome::Verified);
+    Result r = verify(16, true, after, 101, 2);   // read before the write
     assert(r.outcome == Outcome::Unconfirmed && std::strcmp(r.reason, "stale_readback") == 0);
-    r = verify(Request::Enable, true, after, 100, 1);          // read on another link
+    r = verify(16, true, after, 100, 1);          // read on another link
     assert(r.outcome == Outcome::Unconfirmed && std::strcmp(r.reason, "stale_readback") == 0);
-    r = verify(Request::Enable, false, after, 100, 2);
+    r = verify(16, false, after, 100, 2);
     assert(r.outcome == Outcome::WriteFailed);
-    r = verify(Request::Disable, true, after, 100, 2);
+    r = verify(-16, true, after, 100, 2);
     assert(r.outcome == Outcome::Unconfirmed && std::strcmp(r.reason, "readback_mismatch") == 0);
+    // Right activation, wrong limit, in both directions and both signs.
+    r = verify(16, true, parseRead("{\"r\":25}", 100, 2), 100, 2);
+    assert(r.outcome == Outcome::Unconfirmed && std::strcmp(r.reason, "limit_mismatch") == 0);
+    r = verify(25, true, after, 100, 2);
+    assert(r.outcome == Outcome::Unconfirmed && std::strcmp(r.reason, "limit_mismatch") == 0);
+    r = verify(-16, true, parseRead("{\"r\":-12}", 100, 2), 100, 2);
+    assert(r.outcome == Outcome::Unconfirmed && std::strcmp(r.reason, "limit_mismatch") == 0);
+    r = verify(-12, true, parseRead("{\"r\":-16}", 100, 2), 100, 2);
+    assert(r.outcome == Outcome::Unconfirmed && std::strcmp(r.reason, "limit_mismatch") == 0);
+    assert(verify(-16, true, parseRead(disabled16, 100, 2), 100, 2).outcome == Outcome::Verified);
+    // Out-of-range or zero written values can never verify (and never negate INT_MIN).
+    for (const int written : {0, INT_MIN, INT_MAX, 101, -101})
+        assert(verify(written, true, after, 100, 2).outcome == Outcome::Unconfirmed);
 
     assert(current(after, true, 2).known());
     assert(!current(after, false, 2).known());
@@ -200,6 +229,26 @@ int scenario(const std::string& name) {
         assert(has(r, "\"result\":\"unconfirmed\"") && has(r, "no_response") &&
                has(r, "\"state\":\"unknown\""));
         assert(!ble.powerBoost().known());   // pre-write state is not kept as evidence
+    } else if (name == "limit-mismatch") {
+        // Enable: -16 read, +16 written and ACKed, +25 read back.
+        ble.expect("r_hsh", "null", disabled16);
+        ble.expect("w_hsh", "16", ack);
+        ble.expect("r_hsh", "null", "{\"r\":25}");
+        String r = run(ble, "enable");
+        assert(r == "{\"request\":\"enable\",\"result\":\"unconfirmed\","
+                    "\"reason\":\"limit_mismatch\",\"written\":16,\"power_boost\":"
+                    "{\"state\":\"enabled\",\"limit_a\":25,\"age_ms\":0}}");
+        // Disable: +20 read, -20 written and ACKed, -16 read back.
+        ble.expect("r_hsh", "null", "{\"r\":20}");
+        ble.expect("w_hsh", "-20", ack);
+        ble.expect("r_hsh", "null", disabled16);
+        r = run(ble, "disable");
+        assert(has(r, "\"result\":\"unconfirmed\"") && has(r, "limit_mismatch") &&
+               has(r, "\"written\":-20") &&
+               has(r, "\"state\":\"disabled\",\"limit_a\":16"));
+        // The observed state is reported; no corrective write was attempted.
+        assert(ble.wire.size() == 6 && ble.wire.back().first == "r_hsh");
+        assert(ble.powerBoost().limitA == 16);
     } else if (name == "disconnect-during-write") {
         ble.expect("r_hsh", "null", disabled16);
         ble.expect("w_hsh", "16", "", [&ble] { ble.connected = false; });
@@ -232,6 +281,15 @@ int scenario(const std::string& name) {
         nativeNow += 2500;
         assert(has(ble.powerBoostStatusFields(), "\"chg_power_boost_age_ms\":2500"));
     } else if (name == "stop-preempts") {
+        // A STOP admitted after the request was claimed: no BLE traffic.
+        ble._priorityStopPending = false;
+        assert(ble.enqueueRequest(kQueueMethod, "enable") != 0);
+        WallboxBLE::BleReq claimed;
+        assert(ble._takeNextRequest(claimed));
+        ble._priorityStopPending = true;
+        assert(has(ble._executePowerBoostRequest(claimed), "stop_pending"));
+        assert(ble.wire.empty());
+        ble._priorityStopPending = false;
         // A STOP admitted while the initial read is in flight.
         ble.expect("r_hsh", "null", disabled16, [&ble] { ble._priorityStopPending = true; });
         String r = run(ble, "enable");

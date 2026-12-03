@@ -64,13 +64,15 @@ Sample parseRead(const String& reply, uint64_t now, uint32_t link) {
         return s;
     }
     const int value = r.as<int>();
-    const int magnitude = value < 0 ? -value : value;
-    if (magnitude < kMinLimitA || magnitude > kMaxLimitA) {
+    // Range-check the signed value first: negating INT_MIN is undefined.
+    const bool inRange = (value >= kMinLimitA && value <= kMaxLimitA) ||
+                         (value <= -kMinLimitA && value >= -kMaxLimitA);
+    if (!inRange) {
         s.error = "out_of_range";
         return s;
     }
     s.activation = value > 0 ? Activation::Enabled : Activation::Disabled;
-    s.limitA = magnitude;
+    s.limitA = value > 0 ? value : -value;   // exact magnitude, never clamped
     s.error = nullptr;
     return s;
 }
@@ -122,14 +124,20 @@ int writeValue(Request request, const Sample& fresh) {
     return request == Request::Enable ? fresh.limitA : -fresh.limitA;
 }
 
-Result verify(Request request, bool writeAck, const Sample& after,
+Result verify(int written, bool writeAck, const Sample& after,
               uint64_t writeSentAt, uint32_t writeLink) {
     const bool fresh = after.known() && after.link == writeLink &&
         after.uptimeMs >= writeSentAt;
     if (!writeAck) return {Outcome::WriteFailed, "write_not_acknowledged"};
     if (!after.known()) return {Outcome::Unconfirmed, after.error ? after.error : "readback_unknown"};
     if (!fresh) return {Outcome::Unconfirmed, "stale_readback"};
-    if (!satisfies(request, after)) return {Outcome::Unconfirmed, "readback_mismatch"};
+    const Activation wanted = written > 0 ? Activation::Enabled : Activation::Disabled;
+    if (written == 0 || written < -kMaxLimitA || written > kMaxLimitA ||
+        after.activation != wanted)
+        return {Outcome::Unconfirmed, "readback_mismatch"};
+    // The exact magnitude written must come back (range-checked above).
+    if (after.limitA != (written > 0 ? written : -written))
+        return {Outcome::Unconfirmed, "limit_mismatch"};
     return {Outcome::Verified, nullptr};
 }
 

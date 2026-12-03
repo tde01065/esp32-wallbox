@@ -35,7 +35,10 @@ class TestPowerBoost(unittest.TestCase):
         cls.binary = Path(cls.temp.name) / (
             "power_boost.exe" if os.name == "nt" else "power_boost"
         )
-        command = compiler + [
+        # WALLBOX_SANITIZE=1 adds UBSan/ASan (fails on any report).
+        sanitize = (["-fsanitize=undefined,address", "-fno-sanitize-recover=all", "-g"]
+                    if os.environ.get("WALLBOX_SANITIZE") == "1" else [])
+        command = compiler + sanitize + [
             "-std=c++11", "-Wall", "-Wextra", "-Werror",
             "-I", str(ROOT / "tests" / "native"),
             "-I", str(ROOT / "include"),
@@ -61,7 +64,7 @@ class TestPowerBoost(unittest.TestCase):
         for scenario in (
             "enable-from-disabled", "disable-preserves-limit", "already-satisfied",
             "read", "read-failed-no-write", "invalid-queued-payload", "write-failed",
-            "ack-wrong-readback", "disconnect-during-write",
+            "ack-wrong-readback", "limit-mismatch", "disconnect-during-write",
             "disconnect-before-readback", "reconnect-fresh-state", "stop-preempts",
             "charge-interlocks-unaffected",
         ):

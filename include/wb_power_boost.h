@@ -12,7 +12,11 @@
 // the BLE sequence lives in wb_power_boost_control.cpp.
 namespace wb_power_boost {
 
-// Accepted |r_hsh| range. Anything else (including 0) is not a known state.
+// Parser plausibility bounds for |r_hsh|, NOT verified charger capabilities.
+// Only 16 A is physically verified (both signs). 6 A is the charging minimum
+// (g_psh minI=6); 100 A leaves room above the 63 A an earlier MAX reading
+// reported. A value outside the bounds, or 0, is unknown ("out_of_range"),
+// never clamped; a write always reuses the exact magnitude that was read.
 constexpr int kMinLimitA = 6;
 constexpr int kMaxLimitA = 100;
 // Per-BAPI timeout for each read/write in a typed request (read, write,
@@ -66,9 +70,11 @@ struct Result {
     const char* reason;   // nullptr for Observed/Unchanged/Verified
 };
 
-// Decide the outcome after a write. `after` must have been read after the
-// write was sent (uptimeMs >= writeSentAt) on the same connection.
-Result verify(Request request, bool writeAck, const Sample& after,
+// Decide the outcome after writing `written` (signed w_hsh value). Verified
+// only if the write was acknowledged and `after` was read after the write
+// (uptimeMs >= writeSentAt) on the same connection, with the same activation
+// AND exactly the same limit as written.
+Result verify(int written, bool writeAck, const Sample& after,
               uint64_t writeSentAt, uint32_t writeLink);
 
 String resultJson(Request request, const Result& result, int written,
