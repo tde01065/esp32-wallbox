@@ -121,6 +121,7 @@ void WallboxBLE::_invalidateChargeRequestsOnDisconnect() {
     if (!_chargeLinkInvalidated) {
         ++_chargeGeneration;
         _chargeLinkInvalidated = true;
+        _resumeGuard.discardSettledEvidence();
         if (_priorityStopPending) _priorityStop.stopDeferred = true;
     }
     xSemaphoreGive(_reqAdmissionMutex);

@@ -64,6 +64,17 @@ void statusPoll(WallboxBLE& ble, std::initializer_list<const char*> replies) {
     }
 }
 
+// The production loop order for a lost link: the disconnect handling runs on
+// every tick while down, then a successful reconnect.
+void dropAndReconnect(WallboxBLE& ble) {
+    ble.connected = false;
+    ble._invalidateChargeRequestsOnDisconnect();
+    ble._invalidateChargeRequestsOnDisconnect();
+    ble.connected = true;
+    ble._chargeLinkInvalidated = false;
+    ble._chargeReconnected();
+}
+
 void recover(WallboxBLE& ble, const char* status = paused) {
     assert(ble.enqueueRequest("gw_reconcile", "\"confirmed\""));
     ble.expect("r_dat", "null", status);
@@ -1084,6 +1095,80 @@ int runChargeScenario(const std::string& scenario) {
         assert(unsent._resumeGuard.state() == State::StopUnsent);
         statusPoll(unsent, {"", ""});
         assert(unsent._resumeGuard.state() == State::StopUnsent);
+    } else if (scenario == "m3-f09-disconnect-evidence") {
+        // Settled samples collected before a BLE disconnect are not consecutive
+        // with samples from the new link. Verification itself is kept.
+        for (int before : {1, 2}) {
+            WallboxBLE b;
+            verifiedLockedStart(b);
+            for (int i = 0; i < before; ++i) b._observeResume(paused);
+            const State held = b._resumeGuard.state();
+            dropAndReconnect(b);
+            assert(b._resumeGuard.state() == held);  // Not reset to idle.
+            b._observeResumePolicy(overridden);
+            assert(b._resumeGuard.state() == held);
+            assert(b.enqueueRequest("s_cmode", "{\"mode\":0}"));
+            assert(has(b.drain(), "interlocked"));
+            b._observeResume(paused);
+            assert(b._resumeGuard.state() == held);  // One fresh sample.
+            b._observeResume(paused);
+            // Resolved by two fresh samples, so verification survived.
+            assert(b._resumeGuard.state() == State::Idle);
+            assert(b.wire.size() == 2);
+        }
+        // An acknowledged STOP, with and without the delayed-START latch.
+        for (bool verified : {true, false}) {
+            WallboxBLE b;
+            if (verified) verifiedLockedStart(b);
+            else startResume(b);
+            assert(b.enqueueRequest("w_cha", "2"));
+            b.expect("r_dat", "null", charging);
+            b.expect("w_cha", "2", ack);
+            b.drain();
+            assert(b._resumeGuard.recoveryRequired() == !verified);
+            b._observeResume(paused);
+            dropAndReconnect(b);
+            assert(b._resumeGuard.state() == State::Stopping);
+            assert(b._resumeGuard.recoveryRequired() == !verified);
+            b._observeResume(paused);
+            assert(b._resumeGuard.state() == State::Stopping);
+            b._observeResume(paused);
+            assert(b._resumeGuard.state() ==
+                   (verified ? State::Idle : State::RecoveryRequired));
+            assert(b._resumeGuard.recoveryRequired() == !verified);
+        }
+        // Unresolved START protection and STOP intent are kept.
+        WallboxBLE start;
+        startResume(start);
+        dropAndReconnect(start);
+        assert(start._resumeGuard.state() == State::Pending);
+        assert(start.enqueueRequest("s_cmode", "{\"mode\":0}"));
+        assert(has(start.drain(), "interlocked"));
+        assert(start.enqueueRequest("w_cha", "2"));
+        start.expect("r_dat", "null", paused);
+        start.drain();
+        assert(start._resumeGuard.state() == State::StopPending);
+        dropAndReconnect(start);
+        assert(start._resumeGuard.state() == State::StopPending);
+        assert(start._resumeGuard.recoveryRequired());
+        WallboxBLE unsent;
+        startResume(unsent);
+        assert(unsent.enqueueRequest("w_cha", "2"));
+        unsent.expect("r_dat", "null", "");
+        unsent.drain();
+        assert(unsent._resumeGuard.state() == State::StopUnsent);
+        dropAndReconnect(unsent);  // Existing reconnect handling re-arms it.
+        assert(unsent._resumeGuard.state() == State::StopPending);
+        assert(unsent._resumeGuard.recoveryRequired());
+        // A reconciliation cannot be completed from the new link.
+        WallboxBLE reconciling;
+        startResume(reconciling, "");
+        recover(reconciling);
+        dropAndReconnect(reconciling);
+        reconciling._observeResume(paused);
+        assert(reconciling._resumeGuard.state() == State::Failed);
+        reconciling._observeResume(paused);
+        assert(reconciling._resumeGuard.state() == State::Failed);
     } else if (scenario == "m3-f09-unverified-start") {
         // START dispatched, policy confirmed, never physically verified:
         // settled/duplicate/stale observations keep the unresolved protection.

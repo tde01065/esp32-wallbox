@@ -173,10 +173,11 @@ stopped externally, `power_kw` and the phases show zero on the first sample,
 while `start_ready` stays false until the guard has two settled samples and,
 for a resume that confirmed its policy, the following override reading from
 `r_lse` (about every 30 s). Wait for `start_ready`; do not treat zero power as
-readiness. A failed, unreadable or suppressed status poll discards the settled
-samples collected so far, so two new ones are needed. Only `st` 4 or 0 with
-`cp` 0 settles: a verified session that ends in any other state, `st` 6
-included, stays blocked (readiness and execution alike).
+readiness. A failed, unreadable or suppressed status poll, or a BLE disconnect,
+discards the settled samples collected so far, so two new ones are needed. Only
+`st` 4 or 0 with `cp` 0 settles: a verified session that ends in any other
+state, `st` 6 included, stays blocked (readiness and execution alike; see the
+`st` 6 commissioning scenario below).
 
 Readiness is advisory. The gateway enforces its checks again at admission and
 dispatch. `start_ready` does not cover a full queue (`busy`), the 15 s expiry
@@ -305,9 +306,6 @@ Not guaranteed; the consumer must handle these:
   reboot may still take effect.
 - **Delayed delivery** of a QoS 0 message makes the computed sample age too
   low.
-- **Settled samples across a BLE gap.** A failed status poll resets them, but a
-  link loss and reconnect between polls does not: settled samples from before
-  the gap are kept and can count together with later ones.
 - **Missed transitions**, including a BLE drop and reconnect between
   deliveries (visible only as a changed `link_epoch`) or a replug between
   polls.
@@ -510,3 +508,10 @@ charger replies only. Still to be commissioned on hardware, with supervision:
   `read`.
 - BLE loss, MQTT loss and gateway restart produce the unknown states above.
 - Command results for an accepted, a skipped and a rejected START.
+- **`st` 6 after verified charging.** After a verified START, end the session
+  while the charger is locked, with the vehicle connected and again after
+  unplugging. Record raw `r_dat`, `r_sta` and `r_lse`, `resume_state` and
+  `start_ready` until they stop changing, and whether `st` 4 or 0 ever appears.
+  The current guard settles only on those two: while `st` stays 6 it remains
+  `charging` with START blocked. Report the result before any change; no new
+  meaning is assigned to `st` 6 without that evidence.

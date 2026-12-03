@@ -561,7 +561,7 @@ revocation makes it `unresolved`. If it was verified and later stopped
 externally (for example from the Wallbox app), the revocation returns the
 interlock to `idle` once two consecutive fresh settled readings (`st=4` or
 `st=0` with `cp=0`) show it stopped, with no unsettled, failed or unreadable
-status poll in between; until
+status poll or BLE disconnect in between; until
 then it stays `policy-waiting` with `policy=unconfirmed`. A later explicit start
 is then admitted without `recover_resume` (M3-F09). No timer or policy reading
 automatically sends a fallback `w_cha` or a new start.
