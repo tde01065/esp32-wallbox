@@ -27,8 +27,9 @@ disproportionate to the failures they addressed.
 
 On 2026-12-03 physical testing verified that DLM ("Power Boost") can be read,
 enabled and disabled over BLE on the tested charger (see CHARGER_QUIRKS §7).
-This makes a local Power Boost fallback a simple, sufficient safeguard for
-the main failure that matters: HA-managed load balancing silently stopping.
+This makes a local Power Boost fallback a promising, proportionate safeguard
+against HA-managed load balancing silently stopping. Its effectiveness remains
+subject to physical commissioning.
 
 ## Decision
 
@@ -118,7 +119,7 @@ Not introduced unless a concrete remaining failure demonstrates need:
 
 | Mechanism | Why deferred |
 |---|---|
-| Persistent boot generation | Random `boot_id` already distinguishes boots. |
+| Persistent boot generation | Random `boot_id` distinguishes boots but does not establish their order. Conservative reconnect handling and rejection of obsolete observations are required. Persistent boot generation is deferred unless simpler measures prove insufficient. |
 | Controller ownership acquisition | Single EM consumer; `control_owner` is sufficient. |
 | Revocation generations | Restart/reconnect → unknown → suspend covers the case. |
 | Extensive command history | Correlated result + observation is enough to diagnose. |
