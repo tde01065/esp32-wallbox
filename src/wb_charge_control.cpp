@@ -328,11 +328,6 @@ String WallboxBLE::_sendChargeGuarded(const char* par, uint32_t timeoutMs, bool 
     }
     if (kind == wb_stop_guard::Kind::Stop && recent && !_resumeGuard.stopPending())
         return "{\"error\":{\"code\":-1,\"message\":\"stop unconfirmed; recent toggle not retried\"}}";
-    if (kind == wb_stop_guard::Kind::Stop && !_resumeGuard.stopPending() && !legacy &&
-        !wb_resume_guard::isSettled(fresh)) {
-        _resumeGuard.stopUnconfirmed(millis());
-        return _resumeGuard.reply();
-    }
     return _resumeGuard.stopPending() ? _resumeGuard.reply() : wb_stop_guard::skippedReply(kind);
 }
 

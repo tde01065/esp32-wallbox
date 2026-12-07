@@ -121,6 +121,21 @@ core architecture. Don't need to do — but they're on the radar.
 
 ---
 
+## Charging interlock limitations
+
+Left open by the [6 December 2026 correction](incident-2026-12-06-skipped-stop.md).
+Each needs evidence that it matters before it is worked on.
+
+- [ ] **Ambiguous written STOP** — `stop-failed` drops every later STOP, also when
+  charging is observed. No safe automatic retry is established.
+- [ ] **STOP in `recovery-required`** — dropped, including when a delayed START takes
+  effect.
+- [ ] **Status 6 does not settle** — `charging`, `stop-pending` or `stopping` can keep
+  START blocked when a session ends on a locked charger.
+- [ ] **Unused `wb_resume_guard::isSettled`** — its only caller was the removed branch.
+
+---
+
 ## How items move
 
 1. **Pending** (unticked box) — in queue. Open task in the tracker.

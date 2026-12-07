@@ -27,6 +27,8 @@ void startResume(WallboxBLE& ble, const char* result = ack, const char* prefligh
     assert(ble.expected.empty());
 }
 
+const char* queued = "{\"r\":{\"st\":10,\"cp\":0}}";  // Queued by Power Boost.
+const char* lockedIdle = "{\"r\":{\"st\":6,\"cp\":0,\"s\":0}}";
 // Power reported below the 0.5 kW charging threshold but not yet zero.
 const char* decaying = "{\"r\":{\"st\":4,\"cp\":0.3}}";
 
@@ -468,7 +470,8 @@ int runChargeScenario(const std::string& scenario) {
             uncertainStop._invalidateChargeRequestsOnDisconnect();
             uncertainStop.connected = true;
             uncertainStop.expect("r_dat", "null", uncertain);
-            assert(has(uncertainStop.drain(), "stop-failed"));
+            assert(has(uncertainStop.drain(), "not-charging"));
+            assert(uncertainStop._resumeGuard.state() == State::Idle);
             assert(uncertainStop.wire.size() == 1);
         }
     } else if (scenario == "start-during-priority-stop") {
@@ -1286,6 +1289,90 @@ int runChargeScenario(const std::string& scenario) {
         assert(has(c.drain(), "not-charging"));
         assert(has(c.drain(), "cancelled"));
         assert(c.wire.size() == 3 && c.expected.empty());
+    } else if (scenario == "skipped-stop-incident-replay") {
+        // Production, 6 Dec 2026: STOP while Power Boost queued the new session.
+        for (int publication = 0; publication < 2; ++publication) {  // HA repeats it.
+            assert(ble.enqueueRequest("w_cha", "2"));
+            ble.expect("r_dat", "null", queued);
+            assert(has(ble.drain(), "not-charging"));
+            assert(ble._resumeGuard.state() == State::Idle);
+            nativeNow += 60000;
+        }
+        ble._observeResume(lockedIdle);  // The queued session cleared after LOCK.
+        assert(ble._resumeGuard.state() == State::Idle);
+        assert(ble._positiveInterlock() == nullptr);
+        assert(ble.wire.size() == 2 && ble.expected.empty());  // Reads only.
+    } else if (scenario == "skipped-stop-locked-idle") {
+        assert(ble.enqueueRequest("w_cha", "2"));
+        ble.expect("r_dat", "null", lockedIdle);
+        assert(has(ble.drain(), "not-charging"));
+        assert(ble._resumeGuard.state() == State::Idle);
+        assert(ble._positiveInterlock() == nullptr);
+        assert(ble.wire.size() == 1 && ble.expected.empty());
+    } else if (scenario == "skipped-stop-then-charging") {
+        // From an idle guard and from a verified charge that Power Boost queued.
+        for (bool afterCharge : {false, true}) {
+            WallboxBLE b;
+            if (afterCharge) {
+                assert(b.enqueueRequest("w_cha", "1"));
+                b.expect("r_dat", "null", paused);
+                b.expect("w_cha", "1", ack);
+                b.drain();
+                b._observeResume(charging);
+                assert(b._resumeGuard.state() == State::Charging);
+            }
+            const State before = b._resumeGuard.state();
+            assert(b.enqueueRequest("w_cha", "2"));
+            b.expect("r_dat", "null", queued);
+            assert(has(b.drain(), "not-charging"));
+            assert(b._resumeGuard.state() == before);
+            const auto writes = b.wire.size();
+            b._observeResume(charging);  // The gateway holds no STOP intent.
+            assert(b.wire.size() == writes);
+            assert(b.enqueueRequest("w_cha", "2"));  // The controller repeats it.
+            b.expect("r_dat", "null", charging);
+            b.expect("w_cha", "2", ack);
+            assert(has(b.drain(), "stopping"));
+            assert(b.wire.size() == writes + 2 && b.expected.empty());
+            b._observeResume(paused);
+            b._observeResume(paused);
+            assert(b._resumeGuard.state() == State::Idle);
+        }
+    } else if (scenario == "skipped-stop-then-lost-ack") {
+        assert(ble.enqueueRequest("w_cha", "2"));
+        ble.expect("r_dat", "null", queued);
+        ble.drain();
+        assert(ble.enqueueRequest("w_cha", "2"));
+        ble.expect("r_dat", "null", charging);
+        ble.expect("w_cha", "2", "");
+        assert(has(ble.drain(), "stop-failed"));
+        nativeNow += 16000;
+        assert(ble.enqueueRequest("w_cha", "2"));
+        assert(has(ble.drain(), "stop-failed"));
+        assert(ble.enqueueRequest("w_cha", "1"));
+        assert(has(ble.drain(), "interlocked"));
+        assert(ble.wire.size() == 3 && ble.expected.empty());  // No second toggle.
+    } else if (scenario == "queued-stop-after-committed-start") {
+        // A START may still execute: the STOP intent and the latch both stay.
+        assert(ble.enqueueRequest("w_cha", "1"));
+        ble.expect("r_dat", "null", paused);
+        ble.expect("w_cha", "1", ack);
+        ble.drain();
+        assert(ble.enqueueRequest("w_cha", "2"));
+        ble.expect("r_dat", "null", queued);
+        ble.drain();
+        ble._observeResume(lockedIdle);
+        ble._observeResume(lockedIdle);
+        assert(ble._resumeGuard.state() == State::StopPending);
+        assert(ble._resumeGuard.recoveryRequired());
+        ble.expect("r_dat", "null", waiting);
+        ble.expect("w_cha", "2", ack);
+        ble._observeResume(waiting);
+        assert(ble._resumeGuard.state() == State::Stopping);
+        ble._observeResume(paused);
+        ble._observeResume(paused);
+        assert(ble._resumeGuard.state() == State::RecoveryRequired);
+        assert(ble.expected.empty());
     } else {
         return 2;
     }

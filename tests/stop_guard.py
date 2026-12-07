@@ -209,6 +209,23 @@ class TestStopGuard(unittest.TestCase):
                     f"{scenario} failed:\n{result.stdout}{result.stderr}",
                 )
 
+    def test_skipped_stop_does_not_latch(self):
+        # 6 Dec 2026: a STOP that was never written must not disable STOP.
+        for scenario in (
+            "skipped-stop-incident-replay", "skipped-stop-locked-idle",
+            "skipped-stop-then-charging", "skipped-stop-then-lost-ack",
+            "queued-stop-after-committed-start",
+        ):
+            with self.subTest(scenario=scenario):
+                result = subprocess.run(
+                    [str(self.binary), scenario], capture_output=True,
+                    text=True, timeout=10,
+                )
+                self.assertEqual(
+                    result.returncode, 0,
+                    f"{scenario} failed:\n{result.stdout}{result.stderr}",
+                )
+
     def test_policy_resume_orchestration(self):
         for scenario in (
             "policy-power-boost", "policy-schedule", "policy-solar",
