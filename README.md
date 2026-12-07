@@ -628,9 +628,12 @@ Legacy Zentri status cannot safely guard a deferred toggle or a STOP racing an
 unresolved START, so those cases are reported unconfirmed without a write.
 Legacy recovery is not supported by the gateway. If the
 charger has not started yet, no stop toggle is sent to its paused state. When a fresh status
-shows a started session, the normal stop guard applies the stop once. A skipped
-STOP is only considered settled with explicit zero power and paused/unplugged
-status; other waiting or incomplete readings remain unconfirmed. A failed
+shows a started session, the normal stop guard applies the stop once. A STOP
+skipped because the fresh status shows no started session writes nothing,
+replies `not-charging` and does not by itself change the interlock; unless the
+interlock already holds a STOP intent, none is kept, so a controller must repeat
+STOP if charging starts later (see
+[the 6 December 2026 incident](docs/incident-2026-12-06-skipped-stop.md)). A failed
 or unconfirmed stop blocks starts rather than automatically retrying a toggle.
 Once a STOP write has been committed but its result is ambiguous, even a
 repeated STOP cannot automatically re-arm a toggle: deliberate recovery is
