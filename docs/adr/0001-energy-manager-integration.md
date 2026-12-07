@@ -143,6 +143,12 @@ Small, independently reviewable changes:
 8. Only then consider commissioning HA-managed load balancing with Power
    Boost disabled.
 
+Status, 7 December 2026: step 6 was started and is **suspended, incomplete**;
+see [commissioning status](../session-observation.md#commissioning-status-7-december-2026-suspended-incomplete).
+It remains a precondition for commissioning steps 7 and 8. The next activity,
+Step 33 in the project's step numbering, is offline development only (proposed:
+step 7 above, scope to be approved). No deployment is authorized.
+
 Step 4 is implemented; the authoritative contract is in
 [`session-observation.md`](../session-observation.md#mqtt-contract-version-1).
 It narrows two points above: charging command results report

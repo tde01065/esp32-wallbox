@@ -426,7 +426,49 @@ or independent enforcement mechanism are still required for guaranteed
 connection-scoped physical authorization. Do not automatically unlock the
 charger. Maintain explicit manual Wallbox fallback and Power Boost.
 
-## Supervised physical commissioning — not yet performed
+## Commissioning status, 7 December 2026: suspended, incomplete
+
+Pulsar MAX Pro, application firmware 6.14.7, gateway revision
+`eacd0b99ad1b45b1defc25b55dbe4a92ae30431c` (`v3.2.23-57-geacd0b9`), controlled
+by Home Assistant with Power Boost enabled. Operator-reported results; the
+charging procedures below have not been completed.
+
+**Recovery, verified in production.** The guard was `stop-unresolved` with
+`recovery_required=true` on a locked charger (`st` 6). After the controller was
+disarmed, the vehicle disconnected and the charger unlocked, `st` 0,
+`charger_status` 0, `lock_status` 0, `s` 0 and zero power were observed twice.
+One `cmd/recover_resume` `confirmed` moved the guard through `reconciling` to
+`idle` with `recovery_required=false` and `start_ready=true`, seen on two
+observations. Same `boot_id` and `link_epoch`; no reboot, OTA or firmware
+change. Procedure: README "Deliberate recovery".
+
+How that latch arose: a resume of a paused, locked session was acknowledged,
+the session was then lost (`st` 6, `s` 0) before charging was observed, and the
+controller's STOP latched delayed-START recovery; `stop-pending` became
+`stop-unresolved` after 120 s. This is the intended behaviour.
+
+**New session, partial.** An UNLOCK at 6 A configured established a session
+(`st` 2) that delivered no power. It was reported ended (`st` 0) after about
+40 s; the controller then locked the charger and the guard stayed `idle` with
+`start_ready=true`. No START, STOP or current command was sent.
+
+**Connection reporting.** Afterwards `charger_status` stayed 6 (locked, no
+vehicle) although the vehicle had been physically reconnected earlier, across
+13 observations in 90 s. Why the session and vehicle detection were lost is
+unresolved. No gateway defect has been established.
+
+**Not achieved:** energy delivery. **Not exercised:** current ramp, stable
+charging, STOP of active charging, same-session resume.
+
+Open observations, not verified defects:
+
+- Repeated attempts at 6 A configured delivered no energy. An earlier manual
+  charge at 7 A did. Any significance of 6 versus 7 A is an unverified
+  hypothesis, confounded by the intermittent vehicle detection.
+- `st` 1 was reported earlier before any measured energy delivery; open for
+  acceptance review.
+
+## Supervised physical commissioning — not completed
 
 Do not flash, deploy or run these tests autonomously. A qualified operator must
 be present at the charger, with a known manual emergency stop, safe access to

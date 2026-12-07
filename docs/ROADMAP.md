@@ -131,7 +131,14 @@ Each needs evidence that it matters before it is worked on.
 - [ ] **STOP in `recovery-required`** — dropped, including when a delayed START takes
   effect.
 - [ ] **Status 6 does not settle** — `charging`, `stop-pending` or `stopping` can keep
-  START blocked when a session ends on a locked charger.
+  START blocked when a session ends on a locked charger. Seen with `stop-pending`
+  on 7 December 2026; the operator recovery (unplug, unlock, `recover_resume`) was
+  verified in production. Recovery eligibility is deliberately not extended to
+  status 6.
+- [ ] **STOP execution and retry before disabling Power Boost** — assess the cases
+  above, where a STOP is dropped or not retried, as part of the heartbeat watchdog
+  work ([ADR 0001](adr/0001-energy-manager-integration.md#implementation-sequence)
+  steps 7 and 8).
 - [ ] **Unused `wb_resume_guard::isSettled`** — its only caller was the removed branch.
 
 ---
