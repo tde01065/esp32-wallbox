@@ -146,8 +146,11 @@ Small, independently reviewable changes:
 Status, 8 December 2026: step 6 is **incomplete**; see
 [commissioning status](../session-observation.md#commissioning-status-8-december-2026-incomplete).
 It remains a precondition for commissioning steps 7 and 8. Step 33 in the
-project's step numbering is deferred until the next architecture review; its
-scope is pending approval. No deployment is authorized.
+project's step numbering covers the watchdog (step 7) with the coordinated
+communication interruption acceptance, and Step 34 covers Power Boost removal
+(step 8). Both are deferred; Step 33's detailed scope awaits architecture review.
+No deployment is authorized. The watchdog restores Power Boost; it cannot stop
+charging during BLE loss, gateway failure or reboot.
 
 Open architecture finding for Steps 33 and 34: in one event the charger queued
 (`st` 10) while a phase other than the charging phase was over the Power Boost
@@ -198,7 +201,9 @@ still required (see the README "Starting from a manual/schedule override" sectio
 ## Remaining physical commissioning
 
 - DLM actually limits charging current under household load after
-  re-enabling (steps 6 and 7).
+  re-enabling (steps 6 and 7). No phase is overloaded deliberately to show this.
+  One queue event is the only evidence; partial limiting, reaction time, phase
+  rule and the effect of enabling during an active session are unobserved.
 - Watchdog expiry restores and verifies Power Boost with MQTT down, with HA
   down, and with EM inputs invalid (step 7).
 - Gateway restart and BLE reconnect leave Power Boost state unchanged (step 7).

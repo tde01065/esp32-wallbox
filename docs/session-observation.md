@@ -497,6 +497,23 @@ Open observations, not verified defects:
 
 ## Supervised physical commissioning — not completed
 
+**Scope proposal, 8 December 2026**, proportionate to ADR 0001. The procedures
+below are kept as written for reference; where they differ, this table applies.
+Nothing unexecuted counts as passed.
+
+| Procedure | Proposed scope |
+|---|---|
+| 1. Identity and locked ambiguity | keep supported connection observations and deliberate disconnect/reconnect. Removed: unique vehicle identity, a second vehicle, sub-poll replug detection |
+| 2. Autonomous and complete/re-demand | keep Full charge standby, renewed demand and manual fallback. Removed: exhaustive native schedule, solar queue and autonomous charging trials |
+| 3. Pending cancellation | keep one representative supervised cancellation; other queue states by offline coverage. A skip, ACK or zero power is not confirmed cancellation, and no universal physical cancellation is claimed |
+| 4. Races and gaps | offline regression and fault injection; no instrumented production firmware; physical interruptions together with the watchdog work |
+| 5. Command semantics | removed from mandatory commissioning; verify the supported command contract. Unknown protocol semantics remain limitations |
+
+Of the hardware checks under "Deployment, commissioning and rollback" below:
+app STOP, `st` 6 after charging and an accepted START belong to the session
+lifecycle tests; skipped and rejected results rest on offline tests; the
+interruption checks move to the watchdog work.
+
 Do not flash, deploy or run these tests autonomously. A qualified operator must
 be present at the charger, with a known manual emergency stop, safe access to
 the Wallbox app and an independent power/current observation. Record charger
