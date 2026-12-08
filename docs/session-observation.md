@@ -426,6 +426,27 @@ or independent enforcement mechanism are still required for guaranteed
 connection-scoped physical authorization. Do not automatically unlock the
 charger. Maintain explicit manual Wallbox fallback and Power Boost.
 
+## Commissioning status, 8 December 2026: incomplete
+
+Same charger, firmware and gateway revision as the 7 December entry below, Power
+Boost enabled. Operator-reported results, checked against controller history.
+**Supersedes** that entry's statements that no energy was delivered at 6 A and
+that ramp, STOP and same-session resume were not exercised.
+
+Demonstrated: automatic unlock at 6 A and a new session; physical charging at
+6 A; paced 1 A increases to 10 A; STOP of active charging; resume of the same
+session with a reduction to 6 A before START; locking; readiness restored.
+
+Not clean passes: in the first run the test required power before the first
+increase and timed out. In the second, charging was stable with 10 A configured
+but drew only a little over 7 A, so the criterion of at least 9 A timed out. See
+[CHARGER_QUIRKS §8](CHARGER_QUIRKS.md#8-charging-current-what-is-observable).
+
+Still open: deliberate disconnect and reconnect, scheduled charging, the failure
+and interruption cases, and the checks listed below that these runs did not
+cover. Design question: the controller may raise the current on `st` 1 before
+any power is measured.
+
 ## Commissioning status, 7 December 2026: suspended, incomplete
 
 Pulsar MAX Pro, application firmware 6.14.7, gateway revision
