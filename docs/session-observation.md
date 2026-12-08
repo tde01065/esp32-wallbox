@@ -426,7 +426,93 @@ or independent enforcement mechanism are still required for guaranteed
 connection-scoped physical authorization. Do not automatically unlock the
 charger. Maintain explicit manual Wallbox fallback and Power Boost.
 
-## Supervised physical commissioning — not yet performed
+## Commissioning status, 8 December 2026: incomplete
+
+Same charger, firmware and gateway revision as the 7 December entry below, Power
+Boost enabled. Operator-reported results, checked against controller history.
+**Supersedes** that entry's statements that no energy was delivered at 6 A and
+that ramp, STOP and same-session resume were not exercised.
+
+Demonstrated: automatic unlock at 6 A and a new session; physical charging at
+6 A; paced 1 A increases to 10 A; STOP of active charging; resume of the same
+session with a reduction to 6 A before START; locking; readiness restored.
+
+Original test results stand: in the first run the test required power before the
+first increase and timed out. In the second, charging was stable with 10 A
+configured but drew only a little over 7 A, so the criterion of at least 9 A
+timed out.
+
+Review decisions: drawing below the configured limit is normal here (mechanism
+unknown, see
+[CHARGER_QUIRKS §8](CHARGER_QUIRKS.md#8-charging-current-what-is-observable));
+raising the current on `st` 1 before measured power is accepted; the stability
+criterion is 60 s of uninterrupted charging with the paced ramp allowed, and
+drawn current need not reach the limit.
+
+Still open: deliberate disconnect and reconnect, scheduled charging, the failure
+and interruption cases, and the procedures and checks listed below that these
+runs did not cover. None of the numbered procedures below has been dropped.
+
+## Commissioning status, 7 December 2026: suspended, incomplete
+
+Pulsar MAX Pro, application firmware 6.14.7, gateway revision
+`eacd0b99ad1b45b1defc25b55dbe4a92ae30431c` (`v3.2.23-57-geacd0b9`), controlled
+by Home Assistant with Power Boost enabled. Operator-reported results; the
+charging procedures below have not been completed.
+
+**Recovery, verified in production.** The guard was `stop-unresolved` with
+`recovery_required=true` on a locked charger (`st` 6). After the controller was
+disarmed, the vehicle disconnected and the charger unlocked, `st` 0,
+`charger_status` 0, `lock_status` 0, `s` 0 and zero power were observed twice.
+One `cmd/recover_resume` `confirmed` moved the guard through `reconciling` to
+`idle` with `recovery_required=false` and `start_ready=true`, seen on two
+observations. Same `boot_id` and `link_epoch`; no reboot, OTA or firmware
+change. Procedure: README "Deliberate recovery".
+
+How that latch arose: a resume of a paused, locked session was acknowledged,
+the session was then lost (`st` 6, `s` 0) before charging was observed, and the
+controller's STOP latched delayed-START recovery; `stop-pending` became
+`stop-unresolved` after 120 s. This is the intended behaviour.
+
+**New session, partial.** An UNLOCK at 6 A configured established a session
+(`st` 2) that delivered no power. It was reported ended (`st` 0) after about
+40 s; the controller then locked the charger and the guard stayed `idle` with
+`start_ready=true`. No START, STOP or current command was sent.
+
+**Connection reporting.** Afterwards `charger_status` stayed 6 (locked, no
+vehicle) although the vehicle had been physically reconnected earlier, across
+13 observations in 90 s. Why the session and vehicle detection were lost is
+unresolved. No gateway defect has been established.
+
+**Not achieved:** energy delivery. **Not exercised:** current ramp, stable
+charging, STOP of active charging, same-session resume.
+
+Open observations, not verified defects:
+
+- Repeated attempts at 6 A configured delivered no energy. An earlier manual
+  charge at 7 A did. Any significance of 6 versus 7 A is an unverified
+  hypothesis, confounded by the intermittent vehicle detection.
+- `st` 1 was reported earlier before any measured energy delivery; open for
+  acceptance review.
+
+## Supervised physical commissioning — not completed
+
+**Scope proposal, 8 December 2026**, proportionate to ADR 0001. The procedures
+below are kept as written for reference; where they differ, this table applies.
+Nothing unexecuted counts as passed.
+
+| Procedure | Proposed scope |
+|---|---|
+| 1. Identity and locked ambiguity | keep supported connection observations and deliberate disconnect/reconnect. Removed: unique vehicle identity, a second vehicle, sub-poll replug detection |
+| 2. Autonomous and complete/re-demand | keep Full charge standby, renewed demand and manual fallback. Removed: exhaustive native schedule, solar queue and autonomous charging trials |
+| 3. Pending cancellation | keep one representative supervised cancellation; other queue states by offline coverage. A skip, ACK or zero power is not confirmed cancellation, and no universal physical cancellation is claimed |
+| 4. Races and gaps | offline regression and fault injection; no instrumented production firmware; physical interruptions together with the watchdog work |
+| 5. Command semantics | removed from mandatory commissioning; verify the supported command contract. Unknown protocol semantics remain limitations |
+
+Of the hardware checks under "Deployment, commissioning and rollback" below:
+app STOP, `st` 6 after charging and an accepted START belong to the session
+lifecycle tests; skipped and rejected results rest on offline tests; the
+interruption checks move to the watchdog work.
 
 Do not flash, deploy or run these tests autonomously. A qualified operator must
 be present at the charger, with a known manual emergency stop, safe access to

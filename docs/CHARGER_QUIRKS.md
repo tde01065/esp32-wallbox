@@ -160,3 +160,31 @@ The gateway uses this only through typed `cmd/power_boost`
 `read`/`enable`/`disable`, which preserves the limit and verifies by fresh
 readback; see the README "Power Boost (DLM) control" section. The fallback is
 planned in [ADR 0001](adr/0001-energy-manager-integration.md).
+
+## 8. Charging current: what is observable
+
+Observed on a Pulsar MAX Pro, firmware 6.14.7, December 2026. "Configured",
+"offered to the vehicle" and "drawn" are different quantities.
+
+| Field | Source and type | Meaning | Confidence |
+|---|---|---|---|
+| `w_mxI` | write, integer A | Sets the configured limit. The gateway accepts 6 to the reported ceiling (32 if none) and does no readback of its own | verified |
+| `r_dat.cur` | integer A (`configured_current_a`) | Configured limit | verified: follows writes, matches the vendor's cloud integration |
+| `r_dat.L1`-`L3` | deci-A (`charger_l1_a`-`l3_a`) | Current drawn through the charger | verified against a separate grid meter |
+| `r_dat.cp` | kW | Charging power | well supported |
+| `r_sta.max_available_current` (also seen in `r_dat`) | integer A | Static ceiling. Unchanged while Power Boost queued a charge, so not a dynamic allowance | well supported |
+| `r_hsh` | signed integer A | Power Boost setting (§7), not an allowance; read on connect and on request | verified |
+| `r_dat.st` = 10 | enum | Queued by Power Boost: the only live Power Boost signal seen | well supported |
+| `r_dca.c1`-`c3` | deci-A | Grid meter at the house, not the charger | well supported |
+| `r_sta.cm`, `r_sta.ic` | not decoded | Meaning unknown | speculative |
+| Offered current, pilot duty cycle, thermal derating | none known | | unavailable |
+
+- Draw may sit well below the configured limit with ample grid headroom. That is
+  not by itself a fault, and nothing exposed says whether the vehicle or the
+  charger is limiting. Do not require drawn current to reach the limit in tests.
+- The `chip_temp` entity is the ESP32's temperature, not the charger's.
+- Once, `st` 10 appeared while a phase other than the charging phase was over the
+  Power Boost limit. A controller that watches only the charging phase can report
+  headroom while the charger allows nothing. This is a single observation, not a
+  verified Power Boost rule.
+- Raw replies were not inspected for further undecoded fields.

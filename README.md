@@ -664,9 +664,28 @@ app rather than repeatedly issuing ON or rebooting to bypass the interlock.
 For `failed`, `unresolved`, `stop-unresolved`, `stop-unsent`, `stop-failed`, or
 `recovery-required`, first reconcile
 the physical charger using the Wallbox app: cancel pending charging/resume,
-leave it paused (or physically unplugged), and stop external controllers from
-issuing commands. Release gateway BLE temporarily if the app needs the link.
-Only after verifying that no resume is outstanding, explicitly confirm recovery:
+leave it paused (`st=4`) or unplugged **and unlocked** (`st=0`), and stop
+external controllers from issuing commands. Release gateway BLE temporarily if
+the app needs the link. A locked charger reports `st=6` even with no vehicle,
+and `st=6` is not eligible for recovery.
+
+For a charger left stopped and locked (`st=6`):
+
+1. Verify it is stopped: zero power and phase currents, and locked.
+2. Withdraw any charging request and disarm the external controller. A
+   controller that stays armed may lock the charger again as soon as it is
+   unlocked.
+3. Physically disconnect the vehicle.
+4. Unlock the charger in the Wallbox app.
+5. Verify fresh `st=0` and zero power.
+6. Confirm recovery (below) **once**.
+7. Verify `resume_state=idle`, `recovery_required=false` and `start_ready=true`
+   in `<base>/session_observation`, on a later status sample too.
+8. Lock the charger before reconnecting the vehicle.
+9. Re-arm the controller only after checking a fresh baseline.
+
+Rebooting the gateway is not a recovery step. Only after verifying that no
+resume is outstanding, explicitly confirm recovery:
 
 - MQTT: `<base>/cmd/recover_resume` with payload `confirmed`
 - HTTP, **only in configurations with the HTTP server enabled**:
