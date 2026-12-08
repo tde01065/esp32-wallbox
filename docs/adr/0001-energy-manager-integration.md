@@ -149,6 +149,15 @@ It remains a precondition for commissioning steps 7 and 8. Step 33 in the
 project's step numbering is deferred until the next architecture review; its
 scope is pending approval. No deployment is authorized.
 
+Open architecture finding for Steps 33 and 34: in one event the charger queued
+(`st` 10) while a phase other than the charging phase was over the Power Boost
+limit and Home Assistant, watching only the charging phase, still reported
+headroom. It is not a verified protocol rule. The watchdog and any Power Boost
+removal assessment must consider single-phase versus all-phase protection, phase
+identification and unexpected phase changes, overload on non-charging phases,
+measurement disagreement and freshness, failure behaviour including the retained
+STOP limitations, and the protections Power Boost currently provides.
+
 Step 4 is implemented; the authoritative contract is in
 [`session-observation.md`](../session-observation.md#mqtt-contract-version-1).
 It narrows two points above: charging command results report

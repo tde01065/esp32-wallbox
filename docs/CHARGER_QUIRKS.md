@@ -185,5 +185,6 @@ Observed on a Pulsar MAX Pro, firmware 6.14.7, December 2026. "Configured",
 - The `chip_temp` entity is the ESP32's temperature, not the charger's.
 - Once, `st` 10 appeared while a phase other than the charging phase was over the
   Power Boost limit. A controller that watches only the charging phase can report
-  headroom while the charger allows nothing.
+  headroom while the charger allows nothing. This is a single observation, not a
+  verified Power Boost rule.
 - Raw replies were not inspected for further undecoded fields.
