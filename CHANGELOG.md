@@ -6,6 +6,27 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed (desired-state contract v2, breaking)
+- **Home Assistant now controls charging with desired state.** New
+  `<base>/cmd/desired` (`charging_allowed`, `current_limit_a`, controller, seq,
+  lease) with `<base>/response/desired`; a persisted `managed` flag; a lease
+  watchdog; and a level-triggered executor on the BLE task as the single writer
+  of `w_cha`/`w_lck`/`w_mxI`/`s_cmode` while managed. Legacy charge commands
+  (MQTT, raw `bapi`, HTTP) are refused with `managed` meanwhile. See
+  `docs/desired-state-contract.md`.
+- **`session_observation` version 2** adds `managed`, `controller`,
+  `desired_seq`, `charging_allowed`, `current_limit_a`, `lease_remaining_ms`,
+  `desired_reason`, `execution` and `last_action*`; maps `st` 6 on MAX 6.14.7
+  to `plug_state`; MQTT buffer raised to 1280 bytes.
+
+### Removed
+- The resume guard and its recovery latch (`recovery-required`,
+  `stop-failed`, settlement), `cmd/recover_resume`, correlated
+  `cmd/charging` results, the priority STOP slot and the readiness fields
+  (`start_ready`, `start_blocked_reason`, `resume_state`). Cancelling during
+  Power Boost waiting or ending a session on a locked charger (`st` 6) can no
+  longer leave a permanent fault.
+
 ### Fixed (resume guard, ADR 0001 step 3, M3-F09)
 - **A START after an app STOP no longer needs `recover_resume`.** A locked
   START that was physically verified and then stopped from the Wallbox app

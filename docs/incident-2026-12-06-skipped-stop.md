@@ -55,14 +55,30 @@ power reading: when the fresh status then shows no started session, it is not re
 
 ## Remaining limitations
 
-Not changed by this correction; tracked in [ROADMAP.md](ROADMAP.md).
+Resolved structurally by the desired-state contract v2
+([desired-state-contract.md](desired-state-contract.md)), which deletes the resume
+guard, `stop-failed`, `recovery-required` and settlement:
 
-- **Ambiguous written STOP.** `stop-failed` still drops every STOP, even if charging is
-  observed. Nothing the gateway has proves a second toggle is safe. Use the Wallbox app;
-  locking does not interrupt ongoing charging.
-- **`recovery-required`.** STOP is also dropped here, including when a delayed START
-  takes effect. Not observed in production.
-- **Status 6 does not settle.** Settlement and reconciliation accept only status 0 or 4
-  (plus the legacy codes). A guard that is `charging`, `stop-pending` or `stopping` when
-  the session ends in status 6 can keep START blocked. Derived from the source; not
-  observed. Status 6 alone does not show that an earlier START cannot still execute.
+- **Ambiguous written STOP.** No latch drops STOP any more. A written STOP whose outcome
+  is unknown is reported (`last_action_result: unacknowledged`,
+  `execution: stop_unconfirmed`). It is written again only after 15 s **and** on a
+  fresh post-write sample that still shows a started session, where the verified toggle
+  semantics make it a pause. It is never written to status 4.
+- **`recovery-required`.** Deleted. A delayed START (observed ~59 s) is handled by the
+  level-triggered executor: under deny, the first started sample gets a STOP; under
+  allow no second START is written within 90 s unless charging is observed.
+- **Status 6 does not settle.** There is no settlement. Status 6 counts as locked; a
+  deny is then `idle` (or `cannot_stop_queued` for 3/8/10/18) and an allow unlocks.
+- **Controller repeats STOP.** No longer needed: the gateway holds the deny itself and
+  writes STOP on the first fresh started sample (≤ one 10 s poll), with the charger
+  locked meanwhile. The incident sequence is replayed in `tests/desired_state.py`
+  (`incident-2026-12-06`).
+
+Still open:
+
+- A queued session (status 3/10) cannot be cancelled by a toggle; it is locked and
+  stopped once it starts (one poll ≈ 10 s plus the fresh pre-read).
+- With BLE down the gateway cannot stop (`execution: ble_disconnected`); Power Boost and
+  the electrical protection remain.
+- Gateway reboot loses the pending STOP/START memory; a managed gateway boots denied.
+- After HA loss, charging stops after the lease (≤ 60 s as HA publishes it) plus a poll.
