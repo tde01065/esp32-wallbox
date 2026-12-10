@@ -1,9 +1,11 @@
-"""Offline tests of the observation, START readiness and command results.
+"""Offline tests of the desired-state contract v2 and its executor.
 
-Compiles production admission, guards, Power Boost and observation sources
-against the native WallboxBLE shim. Charger replies are simulated.
+Compiles the production wb_desired, charge control, session observation,
+command and Power Boost sources against the native WallboxBLE shim
+(tests/native/wb_ble.h). Charger replies are SIMULATED.
 
-Run: python -m unittest tests.session_readiness -v
+Run: python -m unittest tests.desired_state -v
+WALLBOX_SANITIZE=1 adds UBSan/ASan (fails on any report).
 """
 import os
 from pathlib import Path
@@ -16,16 +18,17 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 
 SOURCES = (
-    "src/wb_stop_guard.cpp", "src/wb_resume_guard.cpp", "src/wb_cmd.cpp",
-    "src/wb_charge_control.cpp", "src/wb_power_boost.cpp",
-    "src/wb_power_boost_control.cpp", "src/wb_session_observation.cpp",
-    "src/wb_session_control.cpp", "src/wb_command_result.cpp",
-    "src/wb_charging_command.cpp",
-    "tests/native/session_readiness_main.cpp",
+    "src/wb_desired.cpp", "src/wb_stop_guard.cpp", "src/wb_cmd.cpp",
+    "src/wb_charge_control.cpp", "src/wb_charging_command.cpp",
+    "src/wb_power_boost.cpp", "src/wb_power_boost_control.cpp",
+    "src/wb_session_observation.cpp", "src/wb_session_control.cpp",
+    "tests/native/desired_main.cpp",
 )
 
+VECTORS = ROOT / "tests" / "contract_v2_vectors.json"
 
-class TestSessionReadiness(unittest.TestCase):
+
+class TestDesiredState(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         compiler = shlex.split(os.environ.get("CXX", "g++"))
@@ -39,12 +42,9 @@ class TestSessionReadiness(unittest.TestCase):
                 "ArduinoJson headers missing; use existing PlatformIO libdeps "
                 "or set ARDUINOJSON_INCLUDE to the library's src directory."
             )
-        cls.temp = tempfile.TemporaryDirectory(prefix="wallbox-readiness-")
+        cls.temp = tempfile.TemporaryDirectory(prefix="wallbox-desired-")
         cls.addClassCleanup(cls.temp.cleanup)
-        cls.binary = Path(cls.temp.name) / (
-            "session_readiness.exe" if os.name == "nt" else "session_readiness"
-        )
-        # WALLBOX_SANITIZE=1 adds UBSan/ASan (fails on any report).
+        cls.binary = Path(cls.temp.name) / ("desired.exe" if os.name == "nt" else "desired")
         sanitize = (["-fsanitize=undefined,address", "-fno-sanitize-recover=all", "-g"]
                     if os.environ.get("WALLBOX_SANITIZE") == "1" else [])
         command = compiler + sanitize + [
@@ -55,29 +55,34 @@ class TestSessionReadiness(unittest.TestCase):
         ] + [str(ROOT / source) for source in SOURCES] + ["-o", str(cls.binary)]
         result = subprocess.run(command, capture_output=True, text=True, timeout=180)
         if result.returncode:
-            raise RuntimeError(f"Native readiness build failed:\n{result.stdout}{result.stderr}")
+            raise RuntimeError(f"Native desired-state build failed:\n{result.stdout}{result.stderr}")
 
     def run_binary(self, *args):
         return subprocess.run([str(self.binary), *args], capture_output=True,
                               text=True, timeout=10)
 
-    def test_scenarios(self):
+    def assert_passes(self, *args):
+        result = self.run_binary(*args)
+        self.assertEqual(result.returncode, 0, f"{args}:\n{result.stdout}{result.stderr}")
+        return result
+
+    def test_parse_accept_lease_decide_and_observation(self):
+        self.assert_passes()
+
+    def test_contract_vectors(self):
+        result = self.assert_passes("vectors", str(VECTORS))
+        self.assertGreaterEqual(result.stdout.count("ok "), 12)
+
+    def test_executor_scenarios(self):
         for scenario in (
-            "sources", "publication", "reconnect", "session-states",
-            "stop-visible-before-ready", "recent-start", "unresolved-and-recovery",
-            "pending-stop", "power-boost", "existing-fields", "command-payloads",
-            "command-results", "dispatch-commitment", "resume-readiness",
-            "mqtt-routing", "failed-poll-readiness",
+            "incident-2026-12-06", "power-boost-cancel", "superseded-positive",
+            "repeated-stop", "boot-managed", "link-and-stale", "legacy-paths", "release", "current-evidence", "preread-current",
         ):
             with self.subTest(scenario=scenario):
-                result = self.run_binary(scenario)
-                self.assertEqual(result.returncode, 0,
-                                 f"{scenario} failed:\n{result.stdout}{result.stderr}")
+                self.assert_passes(scenario)
 
     def test_worst_case_serialized_sizes(self):
-        result = self.run_binary("sizes")
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        print("\n" + result.stdout.strip())
+        print("\n" + self.assert_passes("sizes").stdout.strip())
 
     def test_unknown_scenario_is_not_silently_passed(self):
         self.assertEqual(self.run_binary("no-such-scenario").returncode, 2)

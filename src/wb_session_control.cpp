@@ -1,29 +1,42 @@
 // Connects the session observation (wb_session_observation.h) to the BLE
-// task's state: samples, command admission, Power Boost and command results.
+// task's state: samples, desired state/execution and Power Boost.
 // Lock order: _cacheMutex before _reqAdmissionMutex.
 #include "wb_ble.h"
 
 #include <cstdio>
-#include <memory>
 
-// The admission side of START readiness: the checks enqueueRequest and
-// _sendChargeGuarded apply, read from their own state.
-wb_session_observation::CommandGate WallboxBLE::_commandGate() {
-    wb_session_observation::CommandGate gate;
-    const uint32_t threePolls = 3 * _statusPollMs;
-    if (threePolls > gate.maxStatusAgeMs) gate.maxStatusAgeMs = threePolls;
+// Desired/execution projection for session_observation v2. Caller holds
+// _cacheMutex (the reported execution fields live under it).
+wb_session_observation::Control WallboxBLE::_desiredControl() {
+    wb_session_observation::Control c;
+    const uint64_t now = _chargeNowMs();
     xSemaphoreTake(_reqAdmissionMutex, portMAX_DELAY);
-    gate.block = !isConnected() ? "ble_disconnected" : _positiveInterlock();
-    if (!gate.block && _recentlySent(wb_stop_guard::Kind::Start)) gate.block = "recent_start";
-    gate.resumeState = _resumeGuard.name();
-    gate.recoveryRequired = _resumeGuard.recoveryRequired() ||
-        _resumeGuard.state() == wb_resume_guard::Guard::State::RecoveryRequired;
+    const wb_desired::State desired = _desired;
     xSemaphoreGive(_reqAdmissionMutex);
-    return gate;
+    const wb_desired::Permission perm = wb_desired::permission(desired, now);
+    c.managed = desired.managed;
+    snprintf(c.controller, sizeof(c.controller), "%s", desired.controller);
+    snprintf(c.adoption, sizeof(c.adoption), "%s", desired.adoption);
+    c.desiredSeq = desired.seq;
+    c.chargingAllowed = perm.allowed;
+    c.currentLimitA = perm.currentA;
+    c.leaseRemainingMs = perm.leaseRemainingMs;
+    c.desiredReason = wb_desired::desiredReasonName(perm.reason);
+    const auto snap = _sessionObservation.snapshot();
+    const bool stale = !snap.hasStatus || now - snap.statusUptimeMs > wb_desired::kMaxStatusAgeMs;
+    c.execution = !desired.managed ? "unmanaged"
+        : !isConnected() ? "ble_disconnected"
+        : stale ? "status_stale"
+        : wb_desired::executionName(_execution);
+    c.hasLastAction = _lastAction != wb_desired::Action::None;
+    c.lastAction = wb_desired::actionName(_lastAction);
+    c.lastActionResult = wb_desired::actionResultName(_lastActionResult);
+    c.lastActionUptimeMs = _lastActionAt;
+    return c;
 }
 
 void WallboxBLE::_refreshSessionObservation() {
-    _sessionObservation.refresh(_commandGate(),
+    _sessionObservation.refresh(_desiredControl(),
         wb_power_boost::current(_powerBoostSample, isConnected(), _bleLinkSerial.load()),
         _chargeNowMs());
 }
@@ -32,7 +45,6 @@ void WallboxBLE::_observeSessionLink() {
     if (!_cacheMutex) return;
     const bool connected = _chargeTransportConnected();
     if (xSemaphoreTake(_cacheMutex, portMAX_DELAY) == pdTRUE) {
-        _sessionObservation.gate(_commandGate());
         _sessionObservation.link(connected, _chargeNowMs());
         xSemaphoreGive(_cacheMutex);
     }
@@ -45,8 +57,10 @@ void WallboxBLE::_observeSessionStatus(const String& status, uint64_t sampledAt)
     const Protocol protocol = _isZentri && _chgProject.length() == 0 ? Protocol::Zentri
         : (model == "max" || model == "plus") ? Protocol::MaxPlus
         : Protocol::Unknown;
+    // Verified only on MAX Pro application firmware 6.14.7 (docs/session-observation.md).
+    const bool lockedPlugMapping = model == "max" && chargerAppFirmware() == "6.14.7";
     if (xSemaphoreTake(_cacheMutex, portMAX_DELAY) == pdTRUE) {
-        _sessionObservation.gate(_commandGate());
+        _sessionObservation.setLockedPlugMapping(lockedPlugMapping);
         _sessionObservation.status(status, protocol, sampledAt, _chargeNowMs());
         xSemaphoreGive(_cacheMutex);
     }
@@ -55,7 +69,6 @@ void WallboxBLE::_observeSessionStatus(const String& status, uint64_t sampledAt)
 void WallboxBLE::_observeSessionLock(const String& realtime) {
     if (!_cacheMutex) return;
     if (xSemaphoreTake(_cacheMutex, portMAX_DELAY) == pdTRUE) {
-        _sessionObservation.gate(_commandGate());
         _sessionObservation.lockStatus(realtime, _chargeNowMs());
         xSemaphoreGive(_cacheMutex);
     }
@@ -83,24 +96,4 @@ void WallboxBLE::setSessionBootId(const char* bootId) {
     if (!_cacheMutex || xSemaphoreTake(_cacheMutex, portMAX_DELAY) != pdTRUE) return;
     snprintf(_sessionBootId, sizeof(_sessionBootId), "%s", bootId);
     xSemaphoreGive(_cacheMutex);
-}
-
-String WallboxBLE::commandResultJson(const char* commandId, const char* result,
-                                     const char* reason) {
-    char bootId[sizeof(_sessionBootId)] = {};
-    uint32_t linkEpoch = 0;
-    if (_cacheMutex && xSemaphoreTake(_cacheMutex, portMAX_DELAY) == pdTRUE) {
-        snprintf(bootId, sizeof(bootId), "%s", _sessionBootId);
-        linkEpoch = _sessionObservation.snapshot().linkEpoch;
-        xSemaphoreGive(_cacheMutex);
-    }
-    return wb_command_result::json(commandId, result, reason,
-        {bootId, linkEpoch, _chargeNowMs(), _resumeGuard.name()});
-}
-
-void WallboxBLE::_reportCommandResult(const char* commandId, const String& reply, bool committed) {
-    const wb_command_result::Dispatch outcome = wb_command_result::classify(reply, committed);
-    if (_mqttPubEnabled)
-        _enqueueMqttPub("charging", std::make_shared<String>(
-            commandResultJson(commandId, outcome.result, outcome.reason)));
 }

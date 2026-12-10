@@ -2,7 +2,7 @@
 
 ## Offline communication regression tests
 
-`python -m unittest tests.stop_guard tests.communication_guard tests.power_boost tests.session_readiness -v`
+`python -m unittest tests.stop_guard tests.communication_guard tests.power_boost tests.desired_state -v`
 runs every native suite without a broker, gateway or charger. The communication tests
 compile production `bapi.cpp` and `wb_mqtt_transport.h`, using the existing
 ArduinoJson and PubSubClient dependencies and minimal host Arduino/socket shims.
@@ -27,8 +27,7 @@ response-ID compatibility and physical completion still require supervised
 hardware checks. Other Python modules below target a live gateway and are not
 part of the offline/native command.
 
-Session-readiness cases also run the production charging-topic routing
-(`wb_charging_command.cpp`) and the read half of the status poll. Not covered
+Desired-state cases (`tests/desired_state.py`) are described below. Not covered
 natively: the topic dispatch and PubSubClient publication in `wb_mqtt.cpp`, the
 pending-publication ring, delivery order at a broker, and the caching and
 normalisation half of `_pollStatus`.
@@ -59,69 +58,33 @@ Missing `error` and explicit `error:null` both permit state validation; neither
 can make missing/invalid `r.st` or `r.cp` readable. The null-error cases are
 synthetic compatibility tests, not evidence of a real charger's response format.
 
-The same native runner also compiles the real shared HTTP/MQTT command planner
-and resume interlock. Cached planner inputs are stubbed; state classification
-uses the real guard and ArduinoJson. Scenarios cover a 59-second delayed resume,
-duplicate ON/resume commands after the override clears, stop during pending
-resume, rejected/lost/invalid acknowledgments, unresolved transitions (including
-clock wrap), failed stops, queue-admission planning without side effects, and
-ordinary MAX/Plus start/stop plans. The `m3-f09-*` scenarios replay the
-commissioned M3-F09 sequence (verified locked START, app STOP, override) with
-status, power and policy readings arriving in different orders.
+Set `WALLBOX_SANITIZE=1` to build every native suite with
+`-fsanitize=address,undefined` (no recovery):
 
-It also compiles the production `src/wb_charge_control.cpp` unchanged: actual
-queue admission, cancellation generation, request execution, preflight reads,
-resume, stop, and operator recovery. Only FreeRTOS primitives, the BLE transport,
-cached getter inputs, and the clock are stubbed. Deterministic FIFO queues and
-callbacks immediately before and after the production dispatch commitment
-reproduce STOP and expiry at that boundary, STOP during preflight and in-flight
-writes, and stale override flags after charging is
-confirmed. Recovery tests require operator confirmation and two matching fresh
-readings; they reject invalid/active/changed status, revoke timed-out recovery,
-retain pending stops, and reject old ON commands even after recovery completes.
-Regular-queue rejection leaves the cancellation generation unchanged; even a
-rejected duplicate STOP invalidates older positive requests.
-These tests exercise orchestration, not just isolated state-machine decisions.
-They do not emulate NimBLE, ESP32 task scheduling, or the charger's firmware.
-No packages are installed or hardware contacted.
+```powershell
+wsl -d Ubuntu-24.04 --cd $linuxRoot --exec env WALLBOX_SANITIZE=1 python3 -m unittest tests.stop_guard tests.communication_guard tests.power_boost tests.desired_state -v
+```
 
-Additional admission scenarios cover 15-second positive-command expiry
-(including 32-bit clock wrap, a full wrap period, and expiry during preflight),
-disconnect during claimed STOP preflight and dispatch, disconnect invalidation,
-reconnect without replaying old STARTs, offline and queue-saturated priority
-STOP, duplicate STOP admission, lost ACK followed by repeated STOP and delayed
-status, and MAX/Plus and legacy Zentri STOP-to-START paths. The
-transport is simulated; these tests do not establish physical charging safety.
+## Offline desired-state tests
 
-Delayed-START regressions admit STOP after the production dispatch commitment
-but before simulated transport submission, for both normal START and resume.
-They cover lost START acknowledgment, disconnect before STOP admission, STOP
-acknowledgment followed by two Paused samples and delayed Charging, rejection of
-later positive commands, and no repeated STOP toggle. The race latch survives
-observations and timeouts. Explicit recovery only reads state, requires its
-second matching sample, and cannot replay positives admitted while blocked.
-Changed status, timeout and a newer STOP revoke recovery without clearing the
-latch. Existing normal MAX/Plus STOP-to-START tests remain unrestricted when
-charging was observed before STOP admission.
+`python -m unittest tests.desired_state -v` compiles the production
+`wb_desired.cpp` (contract parsing, acceptance, lease, `decide`),
+`wb_charge_control.cpp` (executor glue and legacy one-shot commands),
+`wb_charging_command.cpp`, `wb_cmd.cpp` and `wb_session_observation.cpp`
+against a scripted BLE shim (`tests/native/wb_ble.h`). Unit cases cover
+duplicate/stale/foreign/old-controller deny messages, release, lease expiry
+across timer wrap, `decide()` for every status class, reduction precedence,
+the 90 s start block and the guarded repeated STOP.
 
-Policy-resume orchestration scenarios cover acknowledged resume followed by
-delayed Power Boost approval (`st=10`), waiting for schedule (`st=3`), and waiting
-for solar (`st=18`). They require two fresh post-ACK `r_lse.control_mode=0`
-observations, reject malformed/error/invalid-mode readings, ignore cached
-override changes, accept late policy confirmation, and keep successful policy
-waiting distinct from unresolved execution and physical charging. Duplicate ON,
-STOP before/during/after policy confirmation, a policy pause after charging,
-explicit recovery, and policy-only MQTT updates while charging are covered.
-The `st=2` preflight cases assert an actual `s_cmode` attempt, acceptance only
-after its ACK, and fail-closed rejection/lost-ACK handling without `w_cha`.
-Ordinary start remains independent of policy-resume confirmation.
-
-These are synthetic charger replies, not hardware evidence that every firmware
-accepts `s_cmode` at `st=2` or uses identical policy fields. The real BLE poller
-supplies fresh live-session samples at its existing cadence; native tests drive
-the production policy-observation hook rather than emulating the radio poll loop.
-The current `WB_ASYNC_WEB=0` headless build has no HTTP recovery endpoint:
-operator recovery is available over MQTT, not the live HTTP test suite.
+`tests/contract_v2_vectors.json` holds deterministic cross-component vectors
+(state before, message, expected result/reason/state); the same file is run
+against the Home Assistant publisher/parser. Executor scenarios replay the
+6 December 2026 incident, cancellation during Power Boost waiting (`st` 10),
+unplugged locked `st` 6, a positive superseded at the dispatch commitment, a
+repeated STOP, a managed boot, BLE loss and stale status, the managed refusal
+of legacy paths, and release. `sizes` checks the worst-case observation and
+response against the MQTT buffer. These are synthetic charger replies; they do
+not emulate NimBLE, FreeRTOS scheduling or charger firmware.
 
 ## Live integration tests
 

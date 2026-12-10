@@ -144,7 +144,7 @@ Small, independently reviewable changes:
    Boost disabled.
 
 Step 4 is implemented; the authoritative contract is in
-[`session-observation.md`](../session-observation.md#mqtt-contract-version-1).
+[`session-observation.md`](../session-observation.md#mqtt-contract-version-2).
 It narrows two points above: charging command results report
 `accepted`/`rejected`/`not_dispatched`/`dispatched`/`failed` and never
 `verified` (physical outcome comes from observations), and a Power Boost sample
@@ -166,8 +166,12 @@ charging was physically observed since the START was sent (reset by the next
 START). With that evidence and two consecutive settled zero-power readings,
 the override reading returns the interlock to `idle`; without it the existing
 `unresolved` protection applies unchanged. No timeout, automatic START or
-automatic recovery is added. Physical commissioning of the corrected path is
-still required (see the README "Starting from a manual/schedule override" section).
+automatic recovery is added.
+
+Superseded by the desired-state contract v2
+([desired-state-contract.md](../desired-state-contract.md)): the resume guard,
+its recovery latch and `recover_resume` were deleted; HA publishes desired state
+and the gateway executes it level-triggered.
 
 ## Accepted limitations
 

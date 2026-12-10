@@ -11,8 +11,20 @@ Plan buildCommand(const String& action, const String& value,
                   const String& parParam) {
     Plan p;
 
-    // STOP must reach queue admission even with a paused cache: an older START
-    // may still be queued. Only the BLE task can safely decide to skip its write.
+    // Desired-state contract: while managed only the executor writes
+    // charge-affecting methods.
+    if (wallboxBLE.chargeManaged() &&
+        (action == "start" || action == "stop" || action == "resume" || action == "lock" ||
+         action == "unlock" || action == "current" ||
+         (action == "bapi" && WallboxBLE::isChargeMethod(metParam.c_str())))) {
+        Log.printf("[CMD] %s refused: charging is managed\n", action.c_str());
+        p.outcome = Plan::RESPOND;
+        p.statusCode = 409;
+        p.responseJson = WallboxBLE::managedReply();
+        return p;
+    }
+
+    // A STOP always reaches the BLE task, which checks a fresh status.
     if (action == "start" && wallboxBLE.startStopRedundant(true)) {
         Log.printf("[CMD] %s SKIPPED as redundant (isCharging=%d)\n",
                    action.c_str(), (int)wallboxBLE.isCharging());
@@ -37,7 +49,6 @@ Plan buildCommand(const String& action, const String& value,
     if (action == "start") {
         // Clearing the override can resume asynchronously. Never follow it
         // with a start toggle based on a not-yet-updated r_dat snapshot.
-        // The BLE-task interlock also blocks duplicates after this cache clears.
         if (wallboxBLE.schedulePaused()) {
             p.met = "s_cmode";
             p.par = "{\"mode\":0}";
@@ -61,33 +72,16 @@ Plan buildCommand(const String& action, const String& value,
     }
     // Resume hands control back to the schedule/Eco-Smart policy.
     else if (action == "resume") {
-        if (wallboxBLE.chargingResumeBlocked()) {
-            p.met = "s_cmode";
-            p.par = "{\"mode\":0}";
-            return p;
-        }
-        // No override means nothing to clear. The BLE task also blocks Resume
-        // after confirmed charging, even when this override cache is stale.
+        // No override means nothing to clear.
         if (!wallboxBLE.schedulePaused()) {
             p.outcome = Plan::RESPOND;
             p.statusCode = 200;
             p.responseJson = "{\"status\":\"ok\",\"skipped\":\"not-paused\"}";
             return p;
         }
-        // The BLE task validates fresh state and any post-stop settling.
-        // Only one queue entry is needed, so enqueue failure has no side effects.
+        // The BLE task applies any post-stop settling.
         p.met = "s_cmode";
         p.par = "{\"mode\":0}";
-    }
-    else if (action == "recover_resume") {
-        if (value != "confirmed") {
-            p.outcome = Plan::RESPOND;
-            p.statusCode = 400;
-            p.responseJson = "{\"error\":\"operator reconciliation requires value=confirmed\"}";
-            return p;
-        }
-        p.met = "gw_reconcile";
-        p.par = "\"confirmed\"";
     }
     else if (action == "lock") {
         p.met = bapi::MET_LOCK;

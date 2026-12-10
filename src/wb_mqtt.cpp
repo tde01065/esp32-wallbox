@@ -6,6 +6,7 @@
 #include "wb_net.h"
 #include "wb_mqtt_transport.h"
 #include "wb_charging_command.h"
+#include "wb_session_observation.h"
 #include <WiFi.h>
 #include <ArduinoJson.h>
 
@@ -464,7 +465,7 @@ void WallboxMQTT::begin() {
     wifiClient.setTimeout(1000);
     mqttClient.setServer(cfg.mqttHost.c_str(), cfg.mqttPort);
     mqttClient.setCallback(_mqttCallback);
-    mqttClient.setBufferSize(1024);
+    mqttClient.setBufferSize(wb_session_observation::kMqttBufferBytes);
     // Widen keepalive from the PubSubClient default (15s) so that
     // brief blockages of MQTT.loop() (e.g. during a chain of BAPI
     // calls in pollSettings) don't trip the client-side timeout.
@@ -665,7 +666,10 @@ void WallboxMQTT::_dispatchMessage(const String& t, const String& p) {
         JsonDocument doc;
         if (deserializeJson(doc, p) == DeserializationError::Ok) {
             const char* met = doc["met"];
-            if (met) {
+            if (met && WallboxBLE::isChargeMethod(met) && wallboxBLE.chargeManaged()) {
+                Log.printf("[MQTT] raw %s refused: charging is managed\n", met);
+                wallboxMQTT.publishResponse(met, WallboxBLE::managedReply());
+            } else if (met) {
                 String par = "null";
                 if (doc.containsKey("par") && !doc["par"].isNull()) {
                     serializeJson(doc["par"], par);
@@ -688,6 +692,19 @@ void WallboxMQTT::_dispatchMessage(const String& t, const String& p) {
 
 void WallboxMQTT::_handleCommand(const char* subtopic, const char* payload) {
     String sub = subtopic;
+    if (sub == "desired") {
+        // Desired-state contract v2 (docs/desired-state-contract.md).
+        wb_desired::Message msg;
+        const bool valid = wb_desired::parse(payload, strlen(payload),
+                                             wallboxBLE.maxCurrentCeiling(), msg);
+        // An invalid payload leaves msg.kind None: rejected, epoch echoed.
+        const wb_desired::Outcome outcome = wallboxBLE.applyDesired(msg);
+        if (outcome.result != wb_desired::Result::Accepted)
+            Log.printf("[DESIRED] %s: %s\n", wb_desired::resultName(outcome.result),
+                       wb_desired::reasonName(outcome.reason));
+        wallboxMQTT.publishResponse("desired", wb_desired::responseJson(outcome, valid ? &msg : nullptr));
+        return;
+    }
     if (wb_charging_command::handles(sub)) {
         const bool queued = wb_charging_command::handle(sub, payload,
             [](const String& body) { wallboxMQTT.publishResponse("charging", body); });
@@ -716,6 +733,11 @@ void WallboxMQTT::_handleCommand(const char* subtopic, const char* payload) {
             wallboxMQTT.publishResponse("power_boost",
                 wb_power_boost::rejectionJson(name, "busy"));
         }
+        return;
+    }
+    if ((sub == "current" || sub == "lock") && wallboxBLE.chargeManaged()) {
+        Log.printf("[CMD] cmd/%s refused: charging is managed\n", sub.c_str());
+        wallboxMQTT.publishResponse(sub.c_str(), WallboxBLE::managedReply());
         return;
     }
     if (!wallboxBLE.isConnected()) {

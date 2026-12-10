@@ -1,28 +1,20 @@
+// Charge control: queue admission, the unmanaged one-shot w_cha path and the
+// desired-state executor glue (pure logic in wb_desired / wb_stop_guard).
 #include "wb_ble.h"
 #include "wb_log.h"
 #include "wb_stop_guard.h"
 
 #include <ArduinoJson.h>
+#include <cstdlib>
 #include <cstring>
 
-namespace {
-const char* cancelledReply() {
-    return "{\"r\":null,\"skipped\":\"cancelled-by-stop-or-reconciliation\"}";
-}
-const char* expiredReply() {
-    return "{\"error\":{\"code\":-1,\"message\":\"positive command expired or BLE disconnected; not sent\"}}";
-}
-}
+static int statusStOf(const String& js);
 
 uint32_t WallboxBLE::enqueueRequest(const char* met, const char* par,
                                     ReplyMode replyMode, TaskHandle_t waiter,
-                                    uint32_t bapiTimeoutMs, const char* commandId) {
+                                    uint32_t bapiTimeoutMs) {
     if (!_reqQueue || !met || !_reqAdmissionMutex) {
         Log.println("[BLE] enqueueRequest: queue/admission not initialized");
-        return 0;
-    }
-    if (xSemaphoreTake(_reqAdmissionMutex, portMAX_DELAY) != pdTRUE) {
-        Log.printf("[BLE] enqueueRequest %s: admission busy\n", met);
         return 0;
     }
     BleReq req = {};
@@ -31,321 +23,270 @@ uint32_t WallboxBLE::enqueueRequest(const char* met, const char* par,
     } while (req.reqId == 0);
     strncpy(req.met, met, sizeof(req.met) - 1);
     if (par) strncpy(req.par, par, sizeof(req.par) - 1);
-    if (commandId) strncpy(req.commandId, commandId, sizeof(req.commandId) - 1);
     req.replyMode = replyMode;
     req.waiter = waiter;
-    req.enqueuedAt = _chargeNowMs();
     req.bapiTimeoutMs = bapiTimeoutMs;
-    const auto kind = wb_stop_guard::kindOf(req.met, req.par);
-    const bool positive = kind == wb_stop_guard::Kind::Start ||
-        wb_resume_guard::isResumeCommand(req.met, req.par);
-    const bool stop = kind == wb_stop_guard::Kind::Stop;
-    const bool barrier = stop || strcmp(req.met, "gw_reconcile") == 0;
-    if (positive && !isConnected()) {
-        xSemaphoreGive(_reqAdmissionMutex);
-        Log.printf("[BLE] enqueueRequest %s: BLE disconnected\n", met);
-        return 0;
-    }
-    req.chargeGeneration = _chargeGeneration.load() + (barrier ? 1 : 0);
-    req.stopDeferred = stop && !isConnected();
-    req.blockedPositive = positive && _positiveInterlock() != nullptr;
-    bool queued;
-    if (stop) {
-        // Even a duplicate STOP cancels older positive requests. Keep the
-        // existing pending request rather than silently replacing its waiter.
-        _chargeGeneration = req.chargeGeneration;
-        _resumeGuard.stopAdmitted();
-        queued = !_priorityStopPending;
-        if (queued) {
-            _priorityStop = req;
-            _priorityStopPending = true;
-        }
-    } else {
-        queued = xQueueSend(_reqQueue, &req, 0) == pdTRUE;
-    }
-    // Publish cancellation only after successful admission. The consumer takes
-    // this same short lock before claiming a request, so it cannot outrun us.
-    if (queued && barrier && !stop) _chargeGeneration = req.chargeGeneration;
-    xSemaphoreGive(_reqAdmissionMutex);
-    if (!queued) {
+    if (xQueueSend(_reqQueue, &req, 0) != pdTRUE) {
         Log.printf("[BLE] enqueueRequest %s: queue full, dropped\n", met);
         return 0;
     }
     return req.reqId;
 }
 
-// Shared by queue admission and advisory readiness; caller holds the
-// admission lock.
-const char* WallboxBLE::_positiveInterlock() const {
-    const auto state = _resumeGuard.state();
-    if (_resumeGuard.recoveryRequired() ||
-        state == wb_resume_guard::Guard::State::RecoveryRequired) return "recovery_required";
-    if (_priorityStopPending || _priorityStopInFlight || _resumeGuard.stopPending() ||
-        state == wb_resume_guard::Guard::State::StopUnsent) return "stop_pending";
-    if (_resumeGuard.blocksStart() ||
-        state == wb_resume_guard::Guard::State::Charging) return "interlock";
-    return nullptr;
+bool WallboxBLE::isChargeMethod(const char* met) {
+    return met && (strcmp(met, bapi::MET_START_STOP) == 0 || strcmp(met, bapi::MET_LOCK) == 0 ||
+                   strcmp(met, bapi::MET_SET_CURRENT) == 0 || strcmp(met, "s_cmode") == 0);
 }
 
 bool WallboxBLE::_recentlySent(wb_stop_guard::Kind kind) const {
     const bool stop = kind == wb_stop_guard::Kind::Stop;
-    const bool valid = stop ? _lastStopSentValid : static_cast<bool>(_lastStartSentValid);
-    const uint32_t last = stop ? _lastStopSentMs : static_cast<uint32_t>(_lastStartSentMs);
+    const bool valid = stop ? _lastStopSentValid : _lastStartSentValid;
+    const uint32_t last = stop ? _lastStopSentMs : _lastStartSentMs;
     return valid && (millis() - last) <
         (stop ? wb_stop_guard::kRecentMs : wb_stop_guard::kRecentStartMs);
 }
 
-bool WallboxBLE::_takeNextRequest(BleReq& req) {
-    xSemaphoreTake(_reqAdmissionMutex, portMAX_DELAY);
-    bool found;
-    if (_priorityStopPending) {
-        req = _priorityStop;
-        _priorityStopPending = false;
-        _priorityStopInFlight = true;
-        found = true;
-    } else {
-        found = xQueueReceive(_reqQueue, &req, 0) == pdTRUE;
-    }
-    xSemaphoreGive(_reqAdmissionMutex);
-    return found;
-}
-
-void WallboxBLE::_finishPriorityStop() {
-    xSemaphoreTake(_reqAdmissionMutex, portMAX_DELAY);
-    _priorityStopInFlight = false;
-    xSemaphoreGive(_reqAdmissionMutex);
-}
-
-void WallboxBLE::_invalidateChargeRequestsOnDisconnect() {
-    xSemaphoreTake(_reqAdmissionMutex, portMAX_DELAY);
-    if (!_chargeLinkInvalidated) {
-        ++_chargeGeneration;
-        _chargeLinkInvalidated = true;
-        _resumeGuard.discardSettledEvidence();
-        if (_priorityStopPending) _priorityStop.stopDeferred = true;
-    }
-    xSemaphoreGive(_reqAdmissionMutex);
-}
-
+// The dispatch commitment, right before a charge method goes on the wire.
+// A deny (or a managed flip) between decision and write cancels a positive
+// write here: it is then reported not_sent, never transmitted.
 bool WallboxBLE::_commitChargeDispatch(const char* met, const char* par, bool transportConnected) {
-    const auto kind = wb_stop_guard::kindOf(met, par);
-    const bool positive = kind == wb_stop_guard::Kind::Start ||
-        wb_resume_guard::isResumeCommand(met, par);
-    if (kind == wb_stop_guard::Kind::None && !positive) return true;
+    if (!isChargeMethod(met)) return true;
     xSemaphoreTake(_reqAdmissionMutex, portMAX_DELAY);
-    const bool commit = transportConnected && isConnected() &&
-        (!positive || (!_positiveInvalid() && !_resumeGuard.recoveryRequired()));
+    bool commit = transportConnected && isConnected();
     if (commit) {
-        _chargeWriteCommitted = true;
-        if (positive) _resumeGuard.positiveCommitted();
+        const wb_desired::Permission perm = wb_desired::permission(_desired, _chargeNowMs());
+        switch (_chargeOrigin) {
+        case ChargeOrigin::Legacy:
+            commit = !_desired.managed;
+            break;
+        case ChargeOrigin::ExecutorPositive:
+            // Current: the latest limit. UNLOCK/START/resume: the latest limit
+            // still equals the configured current the decision observed.
+            commit = perm.allowed && perm.currentA ==
+                (strcmp(met, bapi::MET_SET_CURRENT) == 0 ? atoi(par ? par : "") : _positiveCurrentA);
+            break;
+        case ChargeOrigin::ExecutorNegative:
+            break;
+        }
     }
+    if (commit) _chargeWriteCommitted = true;
     xSemaphoreGive(_reqAdmissionMutex);
     return commit;
 }
 
-void WallboxBLE::_retainUnsentStop() {
-    _resumeGuard.stopUnsent(millis());
-    _stopAwaitingReconnect = true;
+static void settleAfterStop(bool stopValid, uint32_t stopAtMs) {
+    if (!stopValid) return;
+    const uint32_t since = millis() - stopAtMs;
+    if (since < wb_stop_guard::kSettleBeforeCmodeMs)
+        vTaskDelay(pdMS_TO_TICKS(wb_stop_guard::kSettleBeforeCmodeMs - since));
 }
 
-void WallboxBLE::_chargeReconnected() {
-    if (!_stopAwaitingReconnect) return;
-    _stopAwaitingReconnect = false;
-    if (_resumeGuard.state() != wb_resume_guard::Guard::State::StopUnsent) return;
-    if (_isZentri && _chgProject.length() == 0) {
-        _resumeGuard.stopUnconfirmed(millis());
-        return;
-    }
-    _resumeGuard.requestStop(millis());
-}
-
-String WallboxBLE::_executeChargeRequest(const BleReq& req, uint32_t timeoutMs) {
-    const String resp = _runChargeRequest(req, timeoutMs);
-    if (req.commandId[0]) _reportCommandResult(req.commandId, resp, _chargeWriteCommitted);
-    return resp;
-}
-
-String WallboxBLE::_runChargeRequest(const BleReq& req, uint32_t timeoutMs) {
-    xSemaphoreTake(_reqAdmissionMutex, portMAX_DELAY);
-    _executingGeneration = req.chargeGeneration;
-    _executingEnqueuedAt = req.enqueuedAt;
-    _chargeWriteCommitted = false;
-    const bool cancelled = _chargeCancelled();
-    xSemaphoreGive(_reqAdmissionMutex);
-    const auto kind = wb_stop_guard::kindOf(req.met, req.par);
-    const bool positive = kind == wb_stop_guard::Kind::Start ||
-        wb_resume_guard::isResumeCommand(req.met, req.par);
-    if (positive && (cancelled || req.blockedPositive)) {
-        Log.printf("[BLE] %s suppressed: %s\n", req.met,
-                   cancelled ? "superseded by stop/reconciliation" : "interlocked at admission");
-        return cancelled ? cancelledReply()
-            : "{\"r\":null,\"skipped\":\"interlocked-at-admission\"}";
-    }
-    if (positive && _positiveInvalid()) return expiredReply();
-    if (strcmp(req.met, "gw_reconcile") == 0) {
-        if (cancelled) return cancelledReply();
-        if (strcmp(req.par, "\"confirmed\"") != 0)
-            return "{\"error\":{\"code\":-1,\"message\":\"operator confirmation required\"}}";
-        return _reconcileResume();
-    }
-    const String resp = kind != wb_stop_guard::Kind::None
-        ? _sendChargeGuarded(req.stopDeferred ? (isPlusCommandFamily() ? "0" : "2") : req.par,
-                             timeoutMs, req.stopDeferred)
-        : _resumeCharging(timeoutMs);
-    // A STOP admitted during a radio operation cannot revoke bytes already
-    // sent. Retain its intent even if the next status still looks paused.
-    if (positive && _chargeWriteCommitted && _chargeCancelled())
-        _resumeGuard.requestStop(millis());
-    return resp;
-}
-
-String WallboxBLE::_resumeCharging(uint32_t timeoutMs) {
-    if (_positiveInvalid()) return _chargeCancelled() ? cancelledReply() : expiredReply();
-    if (!_resumeGuard.begin(millis(), true)) {
-        Log.printf("[BLE] s_cmode resume suppressed: %s\n", _resumeGuard.name());
-        return _resumeGuard.reply();
-    }
-    const bool legacy = _isZentri && _chgProject.length() == 0;
-    if (!legacy) {
-        const String fresh = _sendCommandDirect(bapi::MET_GET_STATUS, "null", 3000);
-        const auto verdict = wb_stop_guard::decide(wb_stop_guard::Kind::Start, false, fresh, false);
-        if (verdict == wb_stop_guard::Verdict::Unreadable) {
-            _resumeGuard.complete("");
-            Log.println("[BLE] resume not sent: fresh status unreadable");
-            return _resumeGuard.reply();
-        }
-        if (wb_stop_guard::sessionCharging(fresh)) {
-            // Never interrupt actual charging. st 2 alone does not establish
-            // that an override cleared: attempt s_cmode and check its ACK.
-            _resumeGuard.observe(fresh);
-            Log.println("[BLE] resume skipped: fresh status confirms charging");
-            return _resumeGuard.reply();
-        }
-    } else if (isCharging()) {
-        _resumeGuard.cancelBeforeSend();
-        return "{\"r\":null,\"skipped\":\"already-started\"}";
-    }
-    if (_lastStopSentValid) {
-        const uint32_t since = millis() - _lastStopSentMs;
-        if (since < wb_stop_guard::kSettleBeforeCmodeMs)
-            vTaskDelay(pdMS_TO_TICKS(wb_stop_guard::kSettleBeforeCmodeMs - since));
-    }
-    if (_positiveInvalid()) {
-        _resumeGuard.cancelBeforeSend();
-        return _chargeCancelled() ? cancelledReply() : expiredReply();
-    }
-    Log.println("[BLE] resume requested; awaiting fresh policy/charging evidence, start toggles blocked");
-    const String resp = _sendCommandDirect("s_cmode", "{\"mode\":0}", timeoutMs);
-    if (!_chargeWriteCommitted) {
-        _resumeGuard.cancelBeforeSend();
-        return _chargeCancelled() ? cancelledReply() : expiredReply();
-    }
-    if (!_resumeGuard.complete(resp)) {
-        Log.printf("[BLE] resume failed/unacknowledged: %s\n", resp.isEmpty() ? "no reply" : resp.c_str());
-        return _resumeGuard.reply();
-    }
-    return wb_resume_guard::Guard::acceptedReply();
-}
-
-String WallboxBLE::_sendChargeGuarded(const char* par, uint32_t timeoutMs, bool deferred) {
+// Unmanaged one-shot w_cha (cmd/charging, HTTP start/stop): written only when a
+// fresh r_dat makes the toggle safe (wb_stop_guard).
+String WallboxBLE::_sendChargeGuarded(const char* par, uint32_t timeoutMs) {
     const auto kind = wb_stop_guard::kindOf(bapi::MET_START_STOP, par);
-    if (kind == wb_stop_guard::Kind::Start) {
-        if (_positiveInvalid()) return _chargeCancelled() ? cancelledReply() : expiredReply();
-        const auto action = _resumeGuard.startAction(schedulePaused());
-        if (action == wb_resume_guard::Guard::StartAction::Block) {
-            Log.printf("[BLE] w_cha start blocked: resume %s\n", _resumeGuard.name());
-            return _resumeGuard.reply();
-        }
-        if (action == wb_resume_guard::Guard::StartAction::Resume)
-            return _resumeCharging(timeoutMs);
-    } else {
-        _chargeWriteCommitted = false;
-        const auto state = _resumeGuard.state();
-        if (state == wb_resume_guard::Guard::State::Stopping ||
-            state == wb_resume_guard::Guard::State::StopFailed ||
-            state == wb_resume_guard::Guard::State::RecoveryRequired)
-            return _resumeGuard.reply();
-        if (state == wb_resume_guard::Guard::State::StopUnsent)
-            _stopAwaitingReconnect = false;
-        _resumeGuard.requestStop(millis());
-    }
     const bool recent = _recentlySent(kind);
     const bool legacy = _isZentri && _chgProject.length() == 0;
-    if (kind == wb_stop_guard::Kind::Stop && deferred && legacy) {
-        _resumeGuard.stopUnconfirmed(millis());
-        return "{\"error\":{\"code\":-1,\"message\":\"deferred stop unconfirmed: legacy status cannot guard toggle\"}}";
-    }
-    if (kind == wb_stop_guard::Kind::Stop && legacy && _resumeGuard.stopPending()) {
-        _resumeGuard.stopUnconfirmed(millis());
-        return "{\"error\":{\"code\":-1,\"message\":\"stop unconfirmed: legacy start outcome cannot guard toggle\"}}";
-    }
     String fresh;
     if ((!recent || kind == wb_stop_guard::Kind::Stop) && !legacy)
         fresh = _sendCommandDirect(bapi::MET_GET_STATUS, "null", 3000);
-    if (kind == wb_stop_guard::Kind::Stop && !_chargeTransportConnected()) {
-        _retainUnsentStop();
-        return _resumeGuard.reply();
-    }
-    if (kind == wb_stop_guard::Kind::Stop && !legacy &&
-        wb_stop_guard::decide(kind, false, fresh, false) == wb_stop_guard::Verdict::Unreadable) {
-        _retainUnsentStop();
-        return _resumeGuard.reply();
-    }
     const auto verdict = wb_stop_guard::decide(kind, recent, fresh, legacy);
-    if (verdict == wb_stop_guard::Verdict::Send) {
-        if (kind == wb_stop_guard::Kind::Start && _positiveInvalid())
-            return _chargeCancelled() ? cancelledReply() : expiredReply();
-        if (kind == wb_stop_guard::Kind::Start) _resumeGuard.begin(millis());
-        String resp = _sendCommandDirect(bapi::MET_START_STOP, par, timeoutMs);
-        if (kind == wb_stop_guard::Kind::Stop) {
-            if (!_chargeWriteCommitted) {
-                _retainUnsentStop();
-                return _resumeGuard.reply();
-            }
-            _lastStopSentMs = millis();
-            _lastStopSentValid = true;
-            _lastStartSentValid = false;
-            _resumeGuard.stopped(resp, millis());
-            return _resumeGuard.reply();
-        } else {
-            if (!_chargeWriteCommitted) {
-                _resumeGuard.cancelBeforeSend();
-                return _chargeCancelled() ? cancelledReply() : expiredReply();
-            }
-            _lastStartSentMs = millis();
-            _lastStartSentValid = true;
-            _lastStopSentValid = false;
-            _resumeGuard.complete(resp);
-        }
-        return resp;
+    if (verdict != wb_stop_guard::Verdict::Send) {
+        Log.printf("[BLE] w_cha %s %s: %s\n", par,
+                   verdict == wb_stop_guard::Verdict::Skip ? "skipped" : "not sent",
+                   wb_stop_guard::reason(kind, recent, verdict));
+        return verdict == wb_stop_guard::Verdict::Unreadable
+            ? String(wb_stop_guard::unreadableReply()) : String(wb_stop_guard::skippedReply(kind));
     }
-    Log.printf("[BLE] w_cha %s %s: %s\n", par,
-               verdict == wb_stop_guard::Verdict::Skip ? "skipped" : "not sent",
-               wb_stop_guard::reason(kind, recent, verdict));
-    if (verdict == wb_stop_guard::Verdict::Unreadable) {
-        if (kind == wb_stop_guard::Kind::Stop) _resumeGuard.stopUnconfirmed(millis());
-        return wb_stop_guard::unreadableReply();
+    _chargeOrigin = ChargeOrigin::Legacy;
+    _chargeWriteCommitted = false;
+    const String resp = _sendCommandDirect(bapi::MET_START_STOP, par, timeoutMs);
+    if (_chargeWriteCommitted) {
+        const bool stop = kind == wb_stop_guard::Kind::Stop;
+        (stop ? _lastStopSentMs : _lastStartSentMs) = millis();
+        _lastStopSentValid = stop;
+        _lastStartSentValid = !stop;
     }
-    if (kind == wb_stop_guard::Kind::Stop && recent && !_resumeGuard.stopPending())
-        return "{\"error\":{\"code\":-1,\"message\":\"stop unconfirmed; recent toggle not retried\"}}";
-    return _resumeGuard.stopPending() ? _resumeGuard.reply() : wb_stop_guard::skippedReply(kind);
+    return resp;
 }
 
-String WallboxBLE::_reconcileResume() {
-    const bool legacy = _isZentri && _chgProject.length() == 0;
-    if (legacy)
-        return "{\"error\":{\"code\":-1,\"message\":\"reconciliation unsupported on legacy status protocol\"}}";
-    const String fresh = _sendCommandDirect(bapi::MET_GET_STATUS, "null", 3000);
-    if (_chargeCancelled() || !_resumeGuard.reconcile(fresh, millis())) {
-        Log.println("[BLE] reconciliation rejected: interlock/state not eligible or superseded");
-        return "{\"error\":{\"code\":-1,\"message\":\"reconciliation requires failed/unresolved interlock and fresh zero-power paused/unplugged state\"}}";
+// ---- Desired state ----
+
+// Called once at boot, before begin() and before MQTT can deliver cmd/desired.
+void WallboxBLE::setDesiredManaged(bool managed) {
+    if (!_reqAdmissionMutex) _reqAdmissionMutex = xSemaphoreCreateMutex();
+    _desired = wb_desired::boot(managed, esp_random());
+    _managedMirror = managed;
+    _desiredWake = true;
+}
+
+wb_desired::Outcome WallboxBLE::applyDesired(const wb_desired::Message& msg) {
+    const uint32_t random = esp_random();
+    xSemaphoreTake(_reqAdmissionMutex, portMAX_DELAY);
+    const wb_desired::Outcome outcome = wb_desired::accept(_desired, msg, _chargeNowMs(), random);
+    const bool managed = _desired.managed;
+    xSemaphoreGive(_reqAdmissionMutex);
+    _managedMirror = managed;
+    if (outcome.result == wb_desired::Result::Accepted) _desiredWake = true;
+    return outcome;
+}
+
+bool WallboxBLE::chargeManaged() { return _managedMirror.load(); }
+
+// Loop tick: a lease expiry ends the adoption (new epoch) and changes the
+// effective permission without a message; run the executor right away.
+void WallboxBLE::_desiredTick() {
+    if (!_reqAdmissionMutex) return;
+    const uint32_t random = esp_random();
+    xSemaphoreTake(_reqAdmissionMutex, portMAX_DELAY);
+    const uint64_t now = _chargeNowMs();
+    if (wb_desired::expireLease(_desired, now, random))
+        Log.println("[DESIRED] lease expired: adoption ended");
+    const bool allowed = wb_desired::permission(_desired, now).allowed;
+    xSemaphoreGive(_reqAdmissionMutex);
+    if (allowed != _desiredAllowedSeen) _desiredWake = true;
+}
+
+// Runs on the BLE task after each r_dat poll: one action per cycle.
+void WallboxBLE::_runDesiredExecutor() {
+    if (!_cacheMutex || !_reqAdmissionMutex) return;
+    xSemaphoreTake(_reqAdmissionMutex, portMAX_DELAY);
+    const wb_desired::State desired = _desired;
+    xSemaphoreGive(_reqAdmissionMutex);
+    const uint64_t now = _chargeNowMs();
+    const wb_desired::Permission perm = wb_desired::permission(desired, now);
+    _desiredAllowedSeen = perm.allowed;
+
+    wb_desired::Observation obs;
+    obs.bleConnected = _chargeTransportConnected();
+    obs.overridePaused = desired.managed && perm.allowed && schedulePaused();
+    xSemaphoreTake(_cacheMutex, portMAX_DELAY);
+    const auto snap = _sessionObservation.snapshot();
+    xSemaphoreGive(_cacheMutex);
+    obs.hasStatus = snap.hasStatus;
+    obs.statusAtMs = snap.statusUptimeMs;
+    obs.status = snap.status;
+    obs.started = snap.statusStarted;
+    obs.hasCurrent = snap.hasConfiguredCurrent;
+    obs.currentA = snap.configuredCurrentA;
+    obs.lock = snap.lock == wb_session_observation::Lock::Locked ? 1
+        : snap.lock == wb_session_observation::Lock::Unlocked ? 0 : -1;
+
+    wb_desired::observe(_execMemory, obs);
+    wb_desired::Decision decision =
+        wb_desired::decide(desired.managed, perm, obs, _execMemory, now);
+    _positiveCurrentA = obs.currentA;
+    auto result = wb_desired::ActionResult::None;
+    if (decision.action != wb_desired::Action::None) {
+        bool committed = false;
+        const String reply = _executeDesired(decision.action, perm.currentA, committed);
+        result = wb_desired::classifyReply(reply, committed);
+        if (committed)
+            wb_desired::recordWrite(_execMemory, decision.action, perm.currentA, _chargeNowMs());
+        Log.printf("[DESIRED] %s %d -> %s (execution %s)\n",
+                   wb_desired::actionName(decision.action),
+                   decision.action == wb_desired::Action::SetCurrent ? perm.currentA : -1,
+                   wb_desired::actionResultName(result),
+                   wb_desired::executionName(decision.execution));
+        // Non-toggle writes are followed by the next step straight away.
+        if (committed && result == wb_desired::ActionResult::Acknowledged &&
+            (decision.action == wb_desired::Action::SetCurrent ||
+             decision.action == wb_desired::Action::Lock ||
+             decision.action == wb_desired::Action::Unlock))
+            _desiredWake = true;
     }
-    // Ensure the second sample comes from a later poll, not the pre-command
-    // cached reading. No timeout or single observation releases the latch.
-    _lastStatusPoll = millis();
-    _recoveryGeneration = _executingGeneration;
-    Log.println("[BLE] operator reconciliation armed; awaiting independent settled status");
-    return _resumeGuard.reply();
+    // Verified release: nothing left to do under deny (fresh, locked, not
+    // started or queued, no toggle outcome pending). Unless a newer message
+    // arrived meanwhile, hand the charger back.
+    if (desired.releasing && decision.action == wb_desired::Action::None &&
+        decision.execution == wb_desired::Execution::Idle) {
+        const uint32_t random = esp_random();
+        xSemaphoreTake(_reqAdmissionMutex, portMAX_DELAY);
+        const bool unchanged = _desired.releasing && _desired.seq == desired.seq &&
+            strcmp(_desired.controller, desired.controller) == 0;
+        if (unchanged) wb_desired::completeRelease(_desired, random);
+        xSemaphoreGive(_reqAdmissionMutex);
+        if (unchanged) {
+            _managedMirror = false;
+            decision.execution = wb_desired::Execution::Unmanaged;
+            Log.println("[DESIRED] release verified: unmanaged");
+        }
+    }
+    xSemaphoreTake(_cacheMutex, portMAX_DELAY);
+    _execution = decision.execution;
+    if (decision.action != wb_desired::Action::None) {
+        _lastAction = decision.action;
+        _lastActionResult = result;
+        _lastActionAt = _chargeNowMs();
+    }
+    xSemaphoreGive(_cacheMutex);
+}
+
+// Perform one executor action. An empty reply with committed == false means
+// not_sent (disqualified by a fresh pre-read or cancelled at the commitment).
+String WallboxBLE::_executeDesired(wb_desired::Action action, int currentA, bool& committed) {
+    using wb_desired::Action;
+    const bool positive = action == Action::SetCurrent || action == Action::Unlock ||
+        action == Action::Start || action == Action::Resume;
+    String reply;
+    _chargeWriteCommitted = false;
+    if (action == Action::Stop || action == Action::Start || action == Action::Resume) {
+        // Toggles only on a freshly observed state (verified w_cha semantics).
+        const String fresh = _sendCommandDirect(bapi::MET_GET_STATUS, "null", 3000);
+        if (!fresh.isEmpty()) _observeSessionStatus(fresh, _chargeNowMs());
+        const auto kind = action == Action::Stop ? wb_stop_guard::Kind::Stop : wb_stop_guard::Kind::Start;
+        bool ok = wb_stop_guard::decide(kind, false, fresh, false) == wb_stop_guard::Verdict::Send &&
+            (action == Action::Stop || statusStOf(fresh) == 4);
+        if (ok && action != Action::Stop) {
+            // START/resume: the newest sample must itself confirm the configured
+            // current; the dispatch commitment then checks it against the latest limit.
+            xSemaphoreTake(_cacheMutex, portMAX_DELAY);
+            const auto snap = _sessionObservation.snapshot();
+            xSemaphoreGive(_cacheMutex);
+            _positiveCurrentA = snap.hasStatus && snap.hasConfiguredCurrent ? snap.configuredCurrentA : -1;
+            ok = _positiveCurrentA == currentA;
+        }
+        if (!ok) {
+            Log.printf("[DESIRED] %s not sent: fresh status %d, current %d\n",
+                       wb_desired::actionName(action), statusStOf(fresh), _positiveCurrentA);
+            committed = false;
+            return String();
+        }
+    }
+    if (action == Action::Resume) settleAfterStop(_lastStopSentValid, _lastStopSentMs);
+    _chargeOrigin = positive ? ChargeOrigin::ExecutorPositive : ChargeOrigin::ExecutorNegative;
+    _chargeWriteCommitted = false;
+    switch (action) {
+    case Action::SetCurrent:
+        reply = _sendCommandDirect(bapi::MET_SET_CURRENT, String(currentA).c_str(), 5000);
+        break;
+    case Action::Lock:
+    case Action::Unlock:
+        reply = _sendCommandDirect(bapi::MET_LOCK, action == Action::Lock ? "1" : "0", 5000);
+        break;
+    case Action::Stop:
+        reply = _sendCommandDirect(bapi::MET_START_STOP, isPlusCommandFamily() ? "0" : "2", 5000);
+        break;
+    case Action::Start:
+        reply = _sendCommandDirect(bapi::MET_START_STOP, "1", 5000);
+        break;
+    case Action::Resume:
+        reply = _sendCommandDirect("s_cmode", "{\"mode\":0}", 5000);
+        break;
+    case Action::None:
+        break;
+    }
+    _chargeOrigin = ChargeOrigin::Legacy;
+    committed = _chargeWriteCommitted;
+    if (committed && (action == Action::Stop || action == Action::Start || action == Action::Resume)) {
+        const bool stop = action == Action::Stop;
+        (stop ? _lastStopSentMs : _lastStartSentMs) = millis();
+        _lastStopSentValid = stop;
+        _lastStartSentValid = !stop;
+    }
+    // Lock observation must be fresh before the next decision.
+    if (committed && (action == Action::Lock || action == Action::Unlock)) _pollRealtime();
+    return reply;
 }
 
 // Extract r_dat.st (charger status enum) from a status JSON, or -1 if absent.
@@ -357,8 +298,7 @@ static int statusStOf(const String& js) {
     return st.is<int>() ? st.as<int>() : -1;
 }
 
-// The read half of the periodic status poll (_pollStatus caches the result and
-// feeds it to the resume guard).
+// The read half of the periodic status poll (_pollStatus caches the result).
 WallboxBLE::PolledStatus WallboxBLE::_readPolledStatus() {
     String resp = _sendCommandDirect(bapi::MET_GET_STATUS, "null", 5000);
     if (resp.isEmpty() && isConnected()) {
@@ -371,8 +311,8 @@ WallboxBLE::PolledStatus WallboxBLE::_readPolledStatus() {
     }
     PolledStatus poll;
     poll.observation = resp;
-    // Receipt time of `observation`: later work in this poll (a deferred STOP)
-    // must not make the sample look newer.
+    // Receipt time of `observation`: later work in this poll must not make the
+    // sample look newer.
     poll.observedAt = _chargeNowMs();
     bool storeStatus = !resp.isEmpty();
     if (storeStatus) {
@@ -404,39 +344,6 @@ WallboxBLE::PolledStatus WallboxBLE::_readPolledStatus() {
             }
         }
     }
-    // A failed or suppressed poll is an unreadable observation: it resets
-    // settled evidence and revokes a reconciliation, but releases nothing and
-    // keeps a STOP intent.
     if (storeStatus) poll.status = resp;
-    else _observeResume("");
     return poll;
-}
-
-void WallboxBLE::_observeResume(const String& status) {
-    // Order evidence/recovery completion against STOP admission. Never hold
-    // admission while applying the resulting BLE action.
-    xSemaphoreTake(_reqAdmissionMutex, portMAX_DELAY);
-    if (_resumeGuard.state() == wb_resume_guard::Guard::State::Reconciling &&
-        _recoveryGeneration != _chargeGeneration.load())
-        _resumeGuard.revokeReconciliation();
-    const bool stop = _resumeGuard.observe(status, _isZentri && _chgProject.length() == 0);
-    xSemaphoreGive(_reqAdmissionMutex);
-    if (stop) {
-        Log.println("[BLE] resumed session detected; applying pending stop through fresh-state guard");
-        _sendChargeGuarded(isPlusCommandFamily() ? "0" : "2", 5000);
-    }
-    _reportResumeState();
-}
-
-void WallboxBLE::_observeResumePolicy(const String& fresh) {
-    _reportResumeState(_resumeGuard.observePolicy(fresh));
-}
-
-void WallboxBLE::_reportResumeState(bool force) {
-    const auto state = _resumeGuard.state();
-    if (!force && state == _reportedResumeState) return;
-    _reportedResumeState = state;
-    Log.printf("[BLE] charging resume: %s\n", _resumeGuard.name());
-    if (_mqttPubEnabled)
-        _enqueueMqttPub("charging", std::make_shared<String>(_resumeGuard.reply()));
 }

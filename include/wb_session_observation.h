@@ -11,15 +11,30 @@ enum class Protocol { Unknown, MaxPlus, Zentri };
 enum class Plug { Unknown, Connected, Disconnected };
 enum class Lock { Unknown, Locked, Unlocked };
 enum class Reason { Startup, BleConnected, BleDisconnected, MqttConnected, InvalidStatus, Status,
-                    LockStatus, InvalidLock, Readiness, PowerBoost };
+                    LockStatus, InvalidLock, Desired, PlugState, PowerBoost };
 
-// The admission side of START readiness, taken from the gateway's own command
-// admission state (WallboxBLE::_commandGate). Strings are static literals.
-struct CommandGate {
-    const char* block = "ble_disconnected";  // why a START would be refused, or nullptr
-    const char* resumeState = "idle";        // resume guard name()
-    bool recoveryRequired = false;
-    uint32_t maxStatusAgeMs = 30000;         // oldest r_dat that supports readiness
+static const uint32_t kMaxStatusAgeMs = 30000;        // older r_dat: plug_state unknown
+static const uint32_t kMaxChargerStatusAgeMs = 60000; // r_sta.charger_status for st 6
+// PubSubClient buffer (wb_mqtt.cpp): the worst-case v2 observation plus its
+// topic must fit (tests/native/desired_main.cpp "sizes").
+static const uint16_t kMqttBufferBytes = 1280;
+
+// Desired-state contract v2 projection (docs/desired-state-contract.md).
+// Strings are static literals (or nullptr for JSON null).
+struct Control {
+    bool managed = false;
+    char controller[33] = {};            // empty = null
+    char adoption[9] = {};               // gateway adoption epoch (always present)
+    uint32_t desiredSeq = 0;
+    bool chargingAllowed = false;        // effective permission
+    int currentLimitA = 0;               // 0 = null
+    int64_t leaseRemainingMs = -1;       // -1 = null
+    const char* desiredReason = "unmanaged";
+    const char* execution = "unmanaged";
+    const char* lastAction = nullptr;
+    const char* lastActionResult = nullptr;
+    bool hasLastAction = false;
+    uint64_t lastActionUptimeMs = 0;
 };
 
 struct Snapshot {
@@ -49,14 +64,10 @@ struct Snapshot {
     int configuredCurrentA = 0;
     bool hasPhaseCurrent[3] = {};
     uint16_t phaseDeciAmps[3] = {};
-    bool statusStarted = false;  // the stop guard would not send a START on this sample
+    bool statusStarted = false;  // wb_stop_guard::sessionStarted on this sample
     // Link-scoped projection of the cached r_hsh read, with its own sample time.
     wb_power_boost::Sample powerBoost;
-    // Advisory START readiness; admission is still enforced at execution.
-    bool startReady = false;
-    const char* startBlock = "ble_disconnected";  // nullptr when startReady
-    const char* resumeState = "idle";
-    bool recoveryRequired = false;
+    Control control;
 };
 
 class Tracker {
@@ -69,17 +80,19 @@ public:
         status(json, protocol, now, now);
     }
     void lockStatus(const String& json, uint64_t now);
-    // Admission state to use for the next sample event. Records no event.
-    void gate(const CommandGate& gate) { _gate = gate; }
-    // Re-evaluate readiness (including sample age) and project Power Boost.
-    // Records an event only if the published values change; never touches a
-    // source sample or its timestamp.
-    void refresh(const CommandGate& gate, const wb_power_boost::Sample& boost, uint64_t now);
+    // MAX Pro application firmware 6.14.7: st 6 is resolved to a plug state
+    // from a fresh r_sta charger_status (19 connected, 6 disconnected).
+    void setLockedPlugMapping(bool enabled) { _lockedPlugMapping = enabled; }
+    // Project the desired/execution state and Power Boost, and re-evaluate
+    // sample age. Records an event only if a published value changes (the
+    // lease countdown alone is not a change).
+    void refresh(const Control& control, const wb_power_boost::Sample& boost, uint64_t now);
     Snapshot snapshot() const { return _snapshot; }
 
 private:
     void _evaluate(uint64_t now);
-    CommandGate _gate;
+    bool _lockedPlugMapping = false;
+    int _rawPlugStatus = -1;  // st of the last valid sample, for the plug mapping
     Snapshot _snapshot;
 };
 

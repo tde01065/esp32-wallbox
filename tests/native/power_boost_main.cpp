@@ -280,36 +280,17 @@ int scenario(const std::string& name) {
         assert(ble.powerBoost().activation == Activation::Disabled);
         nativeNow += 2500;
         assert(has(ble.powerBoostStatusFields(), "\"chg_power_boost_age_ms\":2500"));
-    } else if (name == "stop-preempts") {
-        // A STOP admitted after the request was claimed: no BLE traffic.
-        ble._priorityStopPending = false;
-        assert(ble.enqueueRequest(kQueueMethod, "enable") != 0);
-        WallboxBLE::BleReq claimed;
-        assert(ble._takeNextRequest(claimed));
-        ble._priorityStopPending = true;
-        assert(has(ble._executePowerBoostRequest(claimed), "stop_pending"));
-        assert(ble.wire.empty());
-        ble._priorityStopPending = false;
-        // A STOP admitted while the initial read is in flight.
-        ble.expect("r_hsh", "null", disabled16, [&ble] { ble._priorityStopPending = true; });
-        String r = run(ble, "enable");
-        assert(has(r, "\"result\":\"preempted\"") && has(r, "stop_pending"));
-        assert(ble.wire.size() == 1);
-        ble._priorityStopPending = false;
-        ble.expect("r_hsh", "null", disabled16);
-        ble.expect("w_hsh", "16", ack, [&ble] { ble._priorityStopPending = true; });
-        r = run(ble, "enable");
-        assert(has(r, "\"result\":\"unconfirmed\"") && has(r, "stop_pending"));
-        assert(ble.wire.back().first == "w_hsh");   // no readback ahead of the STOP
-        assert(!ble.powerBoost().known());
-    } else if (name == "charge-interlocks-unaffected") {
-        // A Power Boost request is not a charge command: it does not cancel or
-        // advance the charge generation and is admitted like other requests.
-        const uint32_t generation = ble._chargeGeneration.load();
-        assert(ble.enqueueRequest(kQueueMethod, "read") != 0);
-        assert(ble._chargeGeneration.load() == generation);
+    } else if (name == "not-a-charge-method") {
+        // Power Boost is not a charge method: it stays available while charging
+        // is managed by cmd/desired.
+        assert(!WallboxBLE::isChargeMethod(kQueueMethod));
+        assert(!WallboxBLE::isChargeMethod(bapi::MET_SET_POWER_BOOST));
         assert(wb_stop_guard::kindOf(kQueueMethod, "enable") == wb_stop_guard::Kind::None);
-        assert(!wb_resume_guard::isResumeCommand(kQueueMethod, "enable"));
+        ble.setDesiredManaged(true);
+        ble.expect("r_hsh", "null", disabled16);
+        ble.expect("w_hsh", "16", ack);
+        ble.expect("r_hsh", "null", enabled16);
+        assert(has(run(ble, "enable"), "\"result\":\"verified\""));
     } else {
         return 2;
     }
