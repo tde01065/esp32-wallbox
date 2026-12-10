@@ -133,12 +133,16 @@ wb_desired::Outcome WallboxBLE::applyDesired(const wb_desired::Message& msg) {
 
 bool WallboxBLE::chargeManaged() { return _managedMirror.load(); }
 
-// Loop tick: a lease expiry changes the effective permission without a
-// message; run the executor right away.
+// Loop tick: a lease expiry ends the adoption (new epoch) and changes the
+// effective permission without a message; run the executor right away.
 void WallboxBLE::_desiredTick() {
     if (!_reqAdmissionMutex) return;
+    const uint32_t random = esp_random();
     xSemaphoreTake(_reqAdmissionMutex, portMAX_DELAY);
-    const bool allowed = wb_desired::permission(_desired, _chargeNowMs()).allowed;
+    const uint64_t now = _chargeNowMs();
+    if (wb_desired::expireLease(_desired, now, random))
+        Log.println("[DESIRED] lease expired: adoption ended");
+    const bool allowed = wb_desired::permission(_desired, now).allowed;
     xSemaphoreGive(_reqAdmissionMutex);
     if (allowed != _desiredAllowedSeen) _desiredWake = true;
 }
@@ -231,11 +235,20 @@ String WallboxBLE::_executeDesired(wb_desired::Action action, int currentA, bool
         const String fresh = _sendCommandDirect(bapi::MET_GET_STATUS, "null", 3000);
         if (!fresh.isEmpty()) _observeSessionStatus(fresh, _chargeNowMs());
         const auto kind = action == Action::Stop ? wb_stop_guard::Kind::Stop : wb_stop_guard::Kind::Start;
-        const bool ok = wb_stop_guard::decide(kind, false, fresh, false) == wb_stop_guard::Verdict::Send &&
+        bool ok = wb_stop_guard::decide(kind, false, fresh, false) == wb_stop_guard::Verdict::Send &&
             (action == Action::Stop || statusStOf(fresh) == 4);
+        if (ok && action != Action::Stop) {
+            // START/resume: the newest sample must itself confirm the configured
+            // current; the dispatch commitment then checks it against the latest limit.
+            xSemaphoreTake(_cacheMutex, portMAX_DELAY);
+            const auto snap = _sessionObservation.snapshot();
+            xSemaphoreGive(_cacheMutex);
+            _positiveCurrentA = snap.hasStatus && snap.hasConfiguredCurrent ? snap.configuredCurrentA : -1;
+            ok = _positiveCurrentA == currentA;
+        }
         if (!ok) {
-            Log.printf("[DESIRED] %s not sent: fresh status %d\n",
-                       wb_desired::actionName(action), statusStOf(fresh));
+            Log.printf("[DESIRED] %s not sent: fresh status %d, current %d\n",
+                       wb_desired::actionName(action), statusStOf(fresh), _positiveCurrentA);
             committed = false;
             return String();
         }

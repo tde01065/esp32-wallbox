@@ -253,15 +253,33 @@ void lease() {
     State s = boot(false, 1);
     const uint64_t t = 0xFFFFFFFFULL - 4000;
     accept(s, msgOf(deny(C1, 1, ep(s))), t, 2);
-    accept(s, msgOf(allow(C1, 2, ep(s), 10, 10)), t, 3);
+    const std::string expired = ep(s);
+    accept(s, msgOf(allow(C1, 2, expired, 10, 10)), t, 3);
     Permission p = permission(s, t + 9999);
     assert(p.allowed && p.leaseRemainingMs == 1 && p.currentA == 10);
     p = permission(s, t + 10000);
     assert(!p.allowed && p.reason == DesiredReason::LeaseExpired && p.leaseRemainingMs == 0);
     assert(p.currentA == 0);
-    // A newer allow renews.
-    accept(s, msgOf(allow(C1, 3, ep(s), 10, 120)), t + 20000, 3);
-    assert(permission(s, t + 139999).allowed && !permission(s, t + 140000).allowed);
+    // K3.3 counterexample: after expiry, a delayed newer ALLOW from the same
+    // controller with the expired epoch arrives before any tick noticed the
+    // expiry. It must not resurrect the permission: expiry ends the adoption.
+    Outcome o = accept(s, msgOf(allow(C1, 3, expired, 10, 120)), t + 20000, 4);
+    assert(o.result == Result::Rejected && o.reason == Reason::ControllerMismatch);
+    assert(!s.controller[0] && s.seq == 0 && ep(s) != expired && std::string(o.adoption) == ep(s));
+    p = permission(s, t + 20000);
+    assert(!p.allowed && p.reason == DesiredReason::LeaseExpired && p.leaseRemainingMs == -1);
+    assert(accept(s, msgOf(deny(C1, 4, expired)), t + 20000, 5).reason == Reason::AdoptionMismatch);
+    assert(!expireLease(s, t + 30000, 6));                    // already ended, epoch kept
+    // The live controller recovers through a fresh adoption with the new epoch.
+    assert(accept(s, msgOf(deny(C1, 5, ep(s))), t + 21000, 6).result == Result::Accepted);
+    assert(permission(s, t + 21000).reason == DesiredReason::Denied);
+    assert(accept(s, msgOf(allow(C1, 6, ep(s), 10, 120)), t + 22000, 7).result == Result::Accepted);
+    assert(permission(s, t + 141999).allowed);
+    assert(accept(s, msgOf(allow(C1, 7, expired, 10, 120)), t + 23000, 8).reason == Reason::AdoptionMismatch);
+    // The tick path expires exactly at the lease end, with a new epoch.
+    const std::string live = ep(s);
+    assert(!expireLease(s, t + 141999, 9) && ep(s) == live);
+    assert(expireLease(s, t + 142000, 9) && ep(s) != live && !permission(s, t + 142000).allowed);
 }
 
 // ---------------- pure: decide ----------------
@@ -640,6 +658,34 @@ int currentEvidence() {
     return 0;
 }
 
+// K3.3: the fresh pre-read before START/resume must itself confirm the
+// configured current; an earlier confirming observation is not enough.
+int prereadCurrent() {
+    const char* noCur = "{\"r\":{\"st\":4,\"cp\":0}}";
+    for (int resume = 0; resume < 2; ++resume) {
+        WallboxBLE b;
+        managedMax(b, 0);
+        b.paused = resume == 1;
+        send(b, allow(C1, 2, ep(b), 6));
+        b.expect("r_dat", "null", st(4, 16).c_str());         // earlier 6 A, pre-read 16 A
+        b.poll(st(4, 6).c_str());
+        assert(writes(b, "w_cha") == 0 && writes(b, "s_cmode") == 0 && lastResult(b) == "not_sent");
+        b.expect("w_mxI", "6", ack);                          // 16 > limit: current first
+        b.poll(st(4, 16).c_str());
+        nativeNow += 10000;
+        b.expect("r_dat", "null", noCur);                     // earlier 6 A, pre-read without cur
+        b.poll(st(4, 6).c_str());
+        assert(writes(b, "w_cha") == 0 && writes(b, "s_cmode") == 0 && lastResult(b) == "not_sent");
+        nativeNow += 10000;
+        b.expect("r_dat", "null", st(4, 6).c_str());          // confirmed by the newest sample
+        if (resume) b.expect("s_cmode", "{\"mode\":0}", ack);
+        else b.expect("w_cha", "1", ack);
+        b.poll(st(4, 6).c_str());
+        assert(writes(b, resume ? "s_cmode" : "w_cha") == 1 && b.expected.empty());
+    }
+    return 0;
+}
+
 int bootManaged() {
     WallboxBLE b;
     b.setDesiredManaged(true);
@@ -677,6 +723,7 @@ int linkAndStale() {
     b.connected = true;
     b._observeSessionLink();
     send(b, allow(C1, 3, ep(b), 16, 10));
+    const std::string expired = ep(b);
     b._runDesiredExecutor();
     b._desiredWake = false;
     b._desiredTick();
@@ -684,6 +731,14 @@ int linkAndStale() {
     nativeNow += 10000;
     b._desiredTick();
     assert(b._desiredWake && std::string(control(b).desiredReason) == "lease_expired");
+    // The tick ended the adoption: the expired epoch's ALLOW is rejected; the
+    // controller re-adopts with a deny and the new epoch, then allows again.
+    assert(!b._desired.controller[0] && ep(b) != expired);
+    assert(send(b, allow(C1, 4, expired, 16, 60)).result == Result::Rejected);
+    assert(std::string(control(b).desiredReason) == "lease_expired");
+    assert(send(b, deny(C1, 5, ep(b))).result == Result::Accepted);
+    assert(send(b, allow(C1, 6, ep(b), 16, 60)).result == Result::Accepted);
+    assert(std::string(control(b).desiredReason) == "allowed");
     return 0;
 }
 
@@ -1075,5 +1130,6 @@ int main(int argc, char** argv) {
     if (scenario == "legacy-paths") return legacyPaths();
     if (scenario == "release") return releaseScenario();
     if (scenario == "current-evidence") return currentEvidence();
+    if (scenario == "preread-current") return prereadCurrent();
     return 2;
 }

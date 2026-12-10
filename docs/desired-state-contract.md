@@ -36,10 +36,15 @@ Kinds: **deny** (managed, not allowed), **allow** (managed, allowed),
 
 **Adoption epoch.** The gateway publishes `adoption` (8 lowercase hex, from
 the hardware RNG) in every observation and response. It draws a new one at
-boot, on every adoption and when a release completes. It is never persisted.
+boot, on every adoption, when a release completes and when an allow lease
+expires. It is never persisted.
 
 Acceptance, in order:
 
+0. An expired allow lease ends the adoption first (controller cleared, seq 0,
+   new epoch). The gateway tick does this within one loop of the expiry; a
+   message arriving before the tick triggers it itself, so it is evaluated
+   against the ended adoption.
 1. Malformed or invalid → `rejected`/`invalid` (no effect).
 2. **deny always revokes** the current permission first, whatever its
    controller, epoch or seq (a negative is always safe). Then:
@@ -57,7 +62,8 @@ Acceptance, in order:
 
 Effective permission = managed ∧ not releasing ∧ last accepted kind is allow ∧
 lease not expired. Lease expiry is a deny (`desired_reason: lease_expired`)
-until a newer allow.
+that also ends the adoption: no allow, however new, restores it; the
+controller must adopt again.
 
 Guarantees (no MQTT ordering assumption; QoS 1 may redeliver or delay):
 
@@ -70,11 +76,13 @@ Guarantees (no MQTT ordering assumption; QoS 1 may redeliver or delay):
   new epoch).
 - Each allow is single-use (strict seq). After HA loss, permission ends at
   most one lease after receipt of the last accepted allow, including one
-  delivered late.
+  delivered late. An expired lease cannot be resurrected: any allow carrying
+  the expired epoch is rejected (`controller_mismatch`).
 
-Takeover / HA restart: HA reads `adoption` from the observation, sends a deny
-with it (adopted; the epoch is renewed), then an allow with the new epoch from
-the response or the next observation. No manual re-arm.
+Takeover / HA restart / expired lease: HA reads `adoption` from the
+observation, sends a deny with it (adopted; the epoch is renewed), then an allow
+with the new epoch from the response or the next observation, subject to its
+normal electrical validation. No manual re-arm.
 
 **Release.** An accepted release makes permission deny and puts the gateway in
 `releasing` (`desired_reason: releasing`, still managed); the executor keeps
@@ -160,10 +168,13 @@ locked = `lock_status` 1, or a fresh `st` 6.
 4. Otherwise `idle` (including `st` 3/10/18 under allow).
 
 Every toggle reads a fresh `r_dat` first and is not sent unless it still
-qualifies (STOP: started; START: `st` 4). Every positive write re-checks the
+qualifies (STOP: started; START/resume: `st` 4 **and** this newest sample's
+configured current equal to the required limit; missing or different →
+`not_sent`). Every positive write re-checks the
 **latest** effective permission under the admission mutex at the dispatch
 commitment: still allowed and its `current_limit_a` equal to the observed
-configured current the decision relied on (for `w_mxI`: the value written).
+configured current the decision relied on (START/resume: the fresh pre-read's;
+for `w_mxI`: the value written).
 Anything else cancels it (`not_sent`).
 Negative writes (STOP, LOCK) are never cancelled.
 

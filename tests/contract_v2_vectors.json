@@ -3,7 +3,8 @@
   "notes": [
     "Each vector: start from state_before, then deliver message (the JSON object published on <base>/cmd/desired) at now_ms and compare with expect; or, if steps is present, apply each step in order to the same state.",
     "state_before: a controller present was adopted by a deny (last accepted kind deny); adoption is the gateway's current epoch (8 lowercase hex), as published in session_observation.",
-    "new_adoption (optional, per step): the epoch the gateway draws from its RNG if this step adopts a controller or completes a release; the published epoch never repeats the previous one.",
+    "new_adoption (optional, per step): the epoch the gateway draws from its RNG if this step adopts a controller, completes a release or finds the allow lease expired on arrival; the published epoch never repeats the previous one.",
+    "An expired allow lease ends the adoption (controller null, seq 0, new epoch) on the gateway tick or, at the latest, when the next message arrives; that message is then evaluated against the new state.",
     "event \"release_verified\" (instead of message): the gateway verified a pending release (fresh, locked, not started, not queued, no toggle outcome pending) and hands the charger back.",
     "expect: only the keys present are checked. result/reason are the <base>/response/desired result and reason (null = none). managed/controller/seq/adoption are the gateway state after the step (controller null = none). charging_allowed and desired_reason are the effective permission at check_ms (default now_ms).",
     "A deny always revokes the current permission, even when its result is ignored/rejected; result only describes adoption/sequence handling.",
@@ -185,6 +186,30 @@
       "message": {"v": 2, "controller": "a1b2c3d4e5f60718", "seq": 2, "adoption": "5eed0002", "managed": true, "charging_allowed": true, "current_limit_a": 10, "lease_s": 10},
       "check_ms": 4294973294,
       "expect": {"result": "accepted", "reason": null, "managed": true, "controller": "a1b2c3d4e5f60718", "seq": 2, "adoption": "5eed0002", "charging_allowed": true, "desired_reason": "allowed"}
+    },
+    {
+      "name": "lease_expired_late_allow_cannot_resurrect",
+      "state_before": {"managed": true, "controller": "a1b2c3d4e5f60718", "seq": 1, "adoption": "5eed0002"},
+      "steps": [
+        {"now_ms": 4294963295, "message": {"v": 2, "controller": "a1b2c3d4e5f60718", "seq": 2, "adoption": "5eed0002", "managed": true, "charging_allowed": true, "current_limit_a": 10, "lease_s": 10},
+         "expect": {"result": "accepted", "reason": null, "charging_allowed": true}},
+        {"now_ms": 4294973295, "new_adoption": "5eed0003", "message": {"v": 2, "controller": "a1b2c3d4e5f60718", "seq": 3, "adoption": "5eed0002", "managed": true, "charging_allowed": true, "current_limit_a": 10, "lease_s": 120},
+         "expect": {"result": "rejected", "reason": "controller_mismatch", "managed": true, "controller": null, "seq": 0, "adoption": "5eed0003", "charging_allowed": false, "desired_reason": "lease_expired"}}
+      ]
+    },
+    {
+      "name": "lease_expired_recovers_by_fresh_adoption",
+      "state_before": {"managed": true, "controller": "a1b2c3d4e5f60718", "seq": 1, "adoption": "5eed0002"},
+      "steps": [
+        {"now_ms": 1000, "message": {"v": 2, "controller": "a1b2c3d4e5f60718", "seq": 2, "adoption": "5eed0002", "managed": true, "charging_allowed": true, "current_limit_a": 10, "lease_s": 10},
+         "expect": {"result": "accepted", "reason": null, "charging_allowed": true}},
+        {"now_ms": 11000, "new_adoption": "5eed0003", "message": {"v": 2, "controller": "a1b2c3d4e5f60718", "seq": 3, "adoption": "5eed0002", "managed": true, "charging_allowed": false},
+         "expect": {"result": "ignored", "reason": "adoption_mismatch", "controller": null, "adoption": "5eed0003", "desired_reason": "lease_expired"}},
+        {"now_ms": 12000, "new_adoption": "5eed0004", "message": {"v": 2, "controller": "a1b2c3d4e5f60718", "seq": 4, "adoption": "5eed0003", "managed": true, "charging_allowed": false},
+         "expect": {"result": "accepted", "reason": null, "managed": true, "controller": "a1b2c3d4e5f60718", "seq": 4, "adoption": "5eed0004", "charging_allowed": false, "desired_reason": "denied"}},
+        {"now_ms": 13000, "message": {"v": 2, "controller": "a1b2c3d4e5f60718", "seq": 5, "adoption": "5eed0004", "managed": true, "charging_allowed": true, "current_limit_a": 10, "lease_s": 60},
+         "expect": {"result": "accepted", "reason": null, "seq": 5, "adoption": "5eed0004", "charging_allowed": true, "desired_reason": "allowed"}}
+      ]
     },
     {
       "name": "invalid_wrong_version",

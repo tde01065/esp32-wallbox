@@ -50,7 +50,8 @@ struct State {
     uint64_t leaseUntilMs = 0;
     bool releasing = false;                     // release accepted, hand-back not yet verified
     bool released = false;                      // unmanaged by a verified release
-    char adoption[kAdoptionLen + 1] = {};       // current epoch; renewed at boot, adoption, release
+    bool leaseExpired = false;                  // adoption ended by an expired lease
+    char adoption[kAdoptionLen + 1] = {};       // current epoch; renewed at boot, adoption, release, lease expiry
 };
 
 struct Outcome {
@@ -71,8 +72,12 @@ struct Permission {
 bool parse(const char* payload, size_t len, int ceilingA, Message& out);
 // `random` seeds a new adoption epoch (esp_random on the gateway).
 State boot(bool persistedManaged, uint32_t random);
+// An expired allow lease ends the adoption: controller cleared, seq 0, new
+// epoch (random). Messages carrying the old epoch can then never restore
+// permission. Returns true if it expired now. Also applied by accept().
+bool expireLease(State& state, uint64_t nowMs, uint32_t random);
 // Any deny revokes the permission, whatever the outcome. random: the epoch
-// drawn if this message adopts a controller.
+// drawn if this message adopts a controller or the lease has expired.
 Outcome accept(State& state, const Message& msg, uint64_t nowMs, uint32_t random);
 // Verified release: unmanaged, controller cleared, seq 0, new epoch.
 void completeRelease(State& state, uint32_t random);

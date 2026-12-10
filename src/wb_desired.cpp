@@ -91,8 +91,22 @@ State boot(bool persistedManaged, uint32_t random) {
     return s;
 }
 
+bool expireLease(State& s, uint64_t nowMs, uint32_t random) {
+    if (!s.managed || s.kind != Kind::Allow || nowMs < s.leaseUntilMs) return false;
+    s.controller[0] = '\0';
+    s.seq = 0;
+    s.kind = Kind::None;
+    s.currentA = 0;
+    s.leaseUntilMs = 0;
+    s.leaseExpired = true;
+    newEpoch(s, random);
+    return true;
+}
+
 Outcome accept(State& s, const Message& m, uint64_t nowMs, uint32_t random) {
     Outcome o;
+    // Expiry is enforced at arrival too, not only by the periodic tick.
+    expireLease(s, nowMs, random);
     if (m.kind != Kind::None) {
         const bool epoch = m.adoption[0] && strcmp(m.adoption, s.adoption) == 0;
         const bool same = s.controller[0] && strcmp(s.controller, m.controller) == 0;
@@ -111,6 +125,7 @@ Outcome accept(State& s, const Message& m, uint64_t nowMs, uint32_t random) {
                 copyText(s.controller, m.controller, kControllerMax);
                 s.managed = true;
                 s.released = false;
+                s.leaseExpired = false;
                 newEpoch(s, random);
             } else if (m.seq <= s.seq) {
                 o.result = Result::Ignored;
@@ -159,7 +174,7 @@ Permission permission(const State& s, uint64_t nowMs) {
     if (s.releasing) {
         p.reason = DesiredReason::Releasing;
     } else if (!s.controller[0]) {
-        p.reason = DesiredReason::NoController;
+        p.reason = s.leaseExpired ? DesiredReason::LeaseExpired : DesiredReason::NoController;
     } else if (s.kind != Kind::Allow) {
         p.reason = DesiredReason::Denied;
     } else if (nowMs < s.leaseUntilMs) {
