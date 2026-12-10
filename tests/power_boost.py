@@ -44,10 +44,10 @@ class TestPowerBoost(unittest.TestCase):
             "-I", str(ROOT / "include"),
             "-I", str(headers[0]),
         ] + [str(ROOT / source) for source in (
-            "src/wb_stop_guard.cpp", "src/wb_resume_guard.cpp", "src/wb_cmd.cpp",
+            "src/wb_stop_guard.cpp", "src/wb_desired.cpp",
             "src/wb_charge_control.cpp", "src/wb_power_boost.cpp",
             "src/wb_power_boost_control.cpp", "src/wb_session_observation.cpp",
-            "src/wb_session_control.cpp", "src/wb_command_result.cpp",
+            "src/wb_session_control.cpp",
             "tests/native/power_boost_main.cpp",
         )] + ["-o", str(cls.binary)]
         result = subprocess.run(command, capture_output=True, text=True, timeout=180)
@@ -67,8 +67,7 @@ class TestPowerBoost(unittest.TestCase):
             "enable-from-disabled", "disable-preserves-limit", "already-satisfied",
             "read", "read-failed-no-write", "invalid-queued-payload", "write-failed",
             "ack-wrong-readback", "limit-mismatch", "disconnect-during-write",
-            "disconnect-before-readback", "reconnect-fresh-state", "stop-preempts",
-            "charge-interlocks-unaffected",
+            "disconnect-before-readback", "reconnect-fresh-state", "not-a-charge-method",
         ):
             with self.subTest(scenario=scenario):
                 result = self.run_binary(scenario)

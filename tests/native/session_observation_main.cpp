@@ -18,7 +18,7 @@ int main() {
     assert(s.hasUsid && s.usid == 17);
     JsonDocument d;
     assert(deserializeJson(d, serialize(s, "boot")).code() == DeserializationError::Ok);
-    assert(d["version"] == 1 && d["boot_id"] == "boot");
+    assert(d["version"] == 2 && d["boot_id"] == "boot");
     assert(d["sequence"] == 2 && d["uptime_ms"] == 20 && d["link_epoch"] == 1);
     assert(d["continuity"] == "unproven" && d["plug_state"] == "connected");
     assert(d["protocol"] == "max_plus" && d["status"] == 2 && d["usid"] == 17);

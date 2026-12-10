@@ -3,8 +3,9 @@
 #include <Arduino.h>
 #include <functional>
 
-// MQTT routing of the charging command topics: cmd/charging, cmd/resume_schedule
-// and cmd/recover_resume. Contract: docs/session-observation.md.
+// MQTT routing of the legacy one-shot charging topics cmd/charging and
+// cmd/resume_schedule. Refused while charging is managed by cmd/desired
+// (docs/desired-state-contract.md).
 namespace wb_charging_command {
 
 bool handles(const String& subtopic);

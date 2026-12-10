@@ -45,6 +45,7 @@ void ConfigManager::load() {
     _cfg.haDeviceId   = _prefs.getString("ha_devid", devIdDefault);
     _cfg.haDiscoveryEnabled = _prefs.getBool("ha_disc", true);
     _cfg.lastSeenFw   = _prefs.getString("last_fw", "");
+    _cfg.desiredManaged = _prefs.getBool("ev_managed", false);
 
     // FORENSIC (task #97): also log the LENGTHS so trailing whitespace,
     // hidden control characters, or empty-but-set values surface in the
@@ -78,6 +79,14 @@ void ConfigManager::load() {
     Log.printf("  HA:         prefix='%s' devid='%s' discovery=%s\n",
         _cfg.haDiscoveryPrefix.c_str(), _cfg.haDeviceId.c_str(),
         _cfg.haDiscoveryEnabled ? "on" : "off");
+    Log.printf("  managed:    %d (cmd/desired)\n", (int)_cfg.desiredManaged);
+}
+
+void ConfigManager::setManaged(bool managed) {
+    if (_cfg.desiredManaged == managed) return;
+    _cfg.desiredManaged = managed;
+    _prefs.putBool("ev_managed", managed);
+    Log.printf("[Config] managed=%d saved\n", (int)managed);
 }
 
 void ConfigManager::save() {
@@ -106,6 +115,7 @@ void ConfigManager::save() {
     _prefs.putString("ha_devid", _cfg.haDeviceId);
     _prefs.putBool("ha_disc", _cfg.haDiscoveryEnabled);
     _prefs.putString("last_fw", _cfg.lastSeenFw);
+    _prefs.putBool("ev_managed", _cfg.desiredManaged);
     Log.println("[Config] Saved to NVS");
 }
 

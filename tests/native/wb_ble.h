@@ -1,12 +1,12 @@
 #pragma once
 #include <Arduino.h>
 #include "bapi.h"
-#include "wb_command_result.h"
+#include "wb_desired.h"
 #include "wb_power_boost.h"
-#include "wb_resume_guard.h"
 #include "wb_session_observation.h"
 #include "wb_stop_guard.h"
 
+#include <atomic>
 #include <cassert>
 #include <deque>
 #include <functional>
@@ -25,6 +25,7 @@ inline int xSemaphoreTake(SemaphoreHandle_t mutex, uint32_t) {
     return pdTRUE;
 }
 inline void xSemaphoreGive(SemaphoreHandle_t mutex) { mutex->unlock(); }
+inline SemaphoreHandle_t xSemaphoreCreateMutex() { return new std::mutex(); }
 extern uint64_t nativeNow;
 inline uint32_t millis() { return static_cast<uint32_t>(nativeNow); }
 inline void vTaskDelay(uint32_t ms) { nativeNow += ms; }
@@ -35,7 +36,8 @@ int xQueueSend(WallboxBLE* queue, const void* req, uint32_t);
 int xQueueReceive(WallboxBLE* queue, void* req, uint32_t);
 
 // Only transport, clock, and FreeRTOS primitives are faked. The production
-// enqueueRequest and charge-control methods are compiled unchanged.
+// charge-control, desired-state, session and Power Boost methods are compiled
+// unchanged (member names and signatures mirror include/wb_ble.h).
 class WallboxBLE {
 public:
     enum class ReplyMode : uint8_t { FIRE_AND_FORGET, WAKE_WAITER, MQTT_PUBLISH, WAKE_AND_MQTT };
@@ -43,28 +45,60 @@ public:
         uint32_t reqId;
         char met[16];
         char par[192];
-        char commandId[wb_command_result::kMaxIdLength + 1];
         ReplyMode replyMode;
         TaskHandle_t waiter;
-        uint64_t enqueuedAt;
-        uint32_t chargeGeneration;
-        bool blockedPositive;
-        bool stopDeferred;
         uint32_t bapiTimeoutMs;
     };
     uint32_t enqueueRequest(const char* met, const char* par = "null",
                            ReplyMode mode = ReplyMode::FIRE_AND_FORGET,
-                           TaskHandle_t waiter = nullptr, uint32_t timeout = 0,
-                           const char* commandId = nullptr);
-    String _runChargeRequest(const BleReq& req, uint32_t timeoutMs);
-    const char* _positiveInterlock() const;
-    bool _recentlySent(wb_stop_guard::Kind kind) const;
-    wb_session_observation::CommandGate _commandGate();
-    void _reportCommandResult(const char* commandId, const String& reply, bool committed);
-    String commandResultJson(const char* commandId, const char* result, const char* reason);
+                           TaskHandle_t waiter = nullptr, uint32_t timeout = 0);
+    bool startStopRedundant(bool wantStart) { return wantStart && charging; }
+    void setDesiredManaged(bool managed);
+    wb_desired::Outcome applyDesired(const wb_desired::Message& msg, bool& managed);
+    bool chargeManaged();
+    static bool isChargeMethod(const char* met);
+    static const char* managedReply() {
+        return "{\"error\":\"managed\",\"message\":\"charging is managed by cmd/desired\"}";
+    }
     void setSessionBootId(const char* bootId);
     bool copySessionObservation(wb_session_observation::Snapshot& out);
     bool invalidateSessionObservation(wb_session_observation::Snapshot& out);
+    wb_power_boost::Sample powerBoost();
+    String powerBoostStatusFields();
+
+    // ---- production private members (public here for the tests) ----
+    bool _recentlySent(wb_stop_guard::Kind kind) const;
+    String _sendChargeGuarded(const char* par, uint32_t timeoutMs);
+    static uint64_t _chargeNowMs() { return nativeNow; }
+    bool _chargeTransportConnected() const { return connected; }
+    enum class ChargeOrigin : uint8_t { Legacy, ExecutorPositive, ExecutorNegative };
+    ChargeOrigin _chargeOrigin = ChargeOrigin::Legacy;
+    bool _commitChargeDispatch(const char* met, const char* par, bool transportConnected);
+    struct PolledStatus {
+        String status;
+        String observation;
+        uint64_t observedAt = 0;
+    };
+    PolledStatus _readPolledStatus();
+    String _executePowerBoostRequest(const BleReq& req);
+    wb_power_boost::Sample _readPowerBoost();
+    void _storePowerBoost(const wb_power_boost::Sample& sample);
+    void _desiredTick();
+    void _runDesiredExecutor();
+    String _executeDesired(wb_desired::Action action, int currentA, bool& committed);
+    wb_session_observation::Control _desiredControl();
+    wb_desired::State _desired;
+    std::atomic<bool> _managedMirror{false};
+    wb_desired::Memory _execMemory;
+    std::atomic<bool> _desiredWake{false};
+    bool _desiredAllowedSeen = false;
+    wb_desired::Execution _execution = wb_desired::Execution::Unmanaged;
+    wb_desired::Action _lastAction = wb_desired::Action::None;
+    wb_desired::ActionResult _lastActionResult = wb_desired::ActionResult::None;
+    uint64_t _lastActionAt = 0;
+    std::mutex admission;
+    SemaphoreHandle_t _reqAdmissionMutex = &admission;
+    bool _chargeWriteCommitted = false;
     void _observeSessionLink();
     void _observeSessionStatus(const String& status, uint64_t sampledAt);
     void _observeSessionLock(const String& realtime);
@@ -72,85 +106,43 @@ public:
     wb_session_observation::Tracker _sessionObservation;
     char _sessionBootId[33] = {};
     uint32_t _statusPollMs = 10000;
-    String _executeChargeRequest(const BleReq& req, uint32_t timeoutMs);
-    String _sendChargeGuarded(const char* par, uint32_t timeoutMs, bool deferred = false);
-    String _resumeCharging(uint32_t timeoutMs);
-    String _reconcileResume();
-    struct PolledStatus {
-        String status;
-        String observation;
-        uint64_t observedAt = 0;
-    };
-    PolledStatus _readPolledStatus();
     String _cachedStatusJson;
-    void _observeResume(const String& status);
-    void _observeResumePolicy(const String& fresh);
-    void _reportResumeState(bool force = false);
-    bool _chargeCancelled() const { return _executingGeneration != _chargeGeneration.load(); }
-    static uint64_t _chargeNowMs() { return nativeNow; }
-    bool _chargeTransportConnected() const { return connected; }
-    bool _positiveExpired() const { return _chargeNowMs() - _executingEnqueuedAt >= kPositiveValidityMs; }
-    bool _positiveInvalid() const { return _chargeCancelled() || _positiveExpired() || !isConnected(); }
-    bool _commitChargeDispatch(const char* met, const char* par, bool transportConnected);
-    bool _takeNextRequest(BleReq& req);
-    void _finishPriorityStop();
-    void _invalidateChargeRequestsOnDisconnect();
-    void _chargeReconnected();
-    void _retainUnsentStop();
-    wb_power_boost::Sample powerBoost();
-    String powerBoostStatusFields();
-    String _executePowerBoostRequest(const BleReq& req);
-    wb_power_boost::Sample _readPowerBoost();
-    void _storePowerBoost(const wb_power_boost::Sample& sample);
-
-    bool connected = true;
-    bool isConnected() const { return connected; }
-    bool paused = false;
-    bool charging = false;
-    bool blocked = false;
-    bool plus = false;
-    bool schedulePaused() const { return paused; }
-    bool isCharging() const { return charging; }
-    bool chargingResumeBlocked() const { return blocked || _resumeGuard.blocksStart(); }
-    bool startStopRedundant(bool start) const {
-        return start && !chargingResumeBlocked() && charging;
-    }
-    bool isPlusCommandFamily() const { return plus; }
-    String chargerProject() const { return plus ? "pulsar-plus" : "pulsar-max"; }
-    String inferredModel() const { return plus ? "plus" : "max"; }
-    int maxCurrentCeiling() const { return 32; }
-
-    std::deque<BleReq> queue;
-    bool queueFull = false;
-    std::mutex admission;
-    SemaphoreHandle_t _reqAdmissionMutex = &admission;
-    WallboxBLE* _reqQueue = this;
-    uint32_t _nextReqId = 1;
-    std::atomic<uint32_t> _chargeGeneration{0};
-    uint32_t _executingGeneration = 0;
-    uint64_t _executingEnqueuedAt = 0;
-    uint32_t _recoveryGeneration = 0;
-    bool _chargeWriteCommitted = false;
-    bool _stopAwaitingReconnect = false;
-    bool _chargeLinkInvalidated = false;
-    static const uint32_t kPositiveValidityMs = 15000;
-    BleReq _priorityStop = {};
-    std::atomic<bool> _priorityStopPending{false};
-    bool _priorityStopInFlight = false;
-    wb_resume_guard::Guard _resumeGuard;
-    wb_resume_guard::Guard::State _reportedResumeState = wb_resume_guard::Guard::State::Idle;
     bool _isZentri = false;
     String _chgProject = "pulsar-max";
+    String _chgAppFw = "6.14.7";
     uint32_t _lastStopSentMs = 0;
-    std::atomic<uint32_t> _lastStartSentMs{0};
+    uint32_t _lastStartSentMs = 0;
     bool _lastStopSentValid = false;
-    std::atomic<bool> _lastStartSentValid{false};
-    uint32_t _lastStatusPoll = 0;
+    bool _lastStartSentValid = false;
     bool _mqttPubEnabled = false;
     std::mutex cache;
     SemaphoreHandle_t _cacheMutex = &cache;
     wb_power_boost::Sample _powerBoostSample;
     std::atomic<uint32_t> _bleLinkSerial{1};
+    WallboxBLE* _reqQueue = this;
+    uint32_t _nextReqId = 1;
+
+    // ---- fakes ----
+    bool connected = true;
+    bool isConnected() const { return connected; }
+    bool paused = false;
+    bool charging = false;
+    bool plus = false;
+    bool schedulePaused() const { return paused; }
+    bool isCharging() const { return charging; }
+    bool isPlusCommandFamily() const { return plus; }
+    String chargerProject() const { return plus ? "pulsar-plus" : "pulsar-max"; }
+    String inferredModel() const { return plus ? "plus" : "max"; }
+    String chargerAppFirmware() const { return _chgAppFw; }
+    int maxCurrentCeiling() const { return 32; }
+    // r_sta read after a lock write (production: _pollRealtime).
+    void _pollRealtime() {
+        const String resp = _sendCommandDirect(bapi::MET_GET_REALTIME, "null", 5000);
+        _observeSessionLock(resp);
+    }
+
+    std::deque<BleReq> queue;
+    bool queueFull = false;
 
     struct ExpectedIO {
         String met;
@@ -161,30 +153,30 @@ public:
     std::deque<ExpectedIO> expected;
     std::vector<std::pair<String, String>> wire;
     std::function<void()> beforeCommit;
-    std::function<void()> afterCommit;
     void expect(const char* met, const char* par, const char* reply,
                 std::function<void()> during = {}) {
         expected.push_back({met, par, reply, during});
     }
-    String _sendCommandDirect(const char* met, const char* par, uint32_t) {
-        if (wb_stop_guard::kindOf(met, par) != wb_stop_guard::Kind::None ||
-            wb_resume_guard::isResumeCommand(met, par)) {
+    String _sendCommandDirect(const char* met, const char* par, uint32_t = 5000) {
+        if (isChargeMethod(met)) {
             if (beforeCommit) {
                 auto hook = std::move(beforeCommit);
                 beforeCommit = {};
                 hook();
             }
             if (!_commitChargeDispatch(met, par, connected)) return "";
-            if (afterCommit) {
-                auto hook = std::move(afterCommit);
-                afterCommit = {};
-                hook();
-            }
         }
-        assert(!expected.empty());
+        if (expected.empty()) {
+            std::fprintf(stderr, "unexpected BAPI %s %s\n", met, par);
+            assert(false);
+        }
         const ExpectedIO next = expected.front();
         expected.pop_front();
-        assert(next.met == met && next.par == par);
+        if (next.met != met || next.par != par) {
+            std::fprintf(stderr, "expected %s %s, got %s %s\n",
+                         next.met.c_str(), next.par.c_str(), met, par);
+            assert(false);
+        }
         wire.emplace_back(met, par);
         if (next.during) next.during();
         return next.reply;
@@ -193,13 +185,26 @@ public:
     void _enqueueMqttPub(const String&, std::shared_ptr<String> body) {
         publications.push_back(*body);
     }
+    // One status poll as production _pollStatus does it (minus caching/meter).
+    void poll(const char* status) {
+        // The poll read comes first; expectations queued before it follow.
+        expected.push_front({bapi::MET_GET_STATUS, "null", status, {}});
+        PolledStatus p = _readPolledStatus();
+        if (!p.status.isEmpty()) _cachedStatusJson = p.status;
+        _observeSessionLink();
+        if (_chargeTransportConnected()) _observeSessionStatus(p.observation, p.observedAt);
+        _runDesiredExecutor();
+    }
+    bool _takeNextRequest(BleReq& req) { return xQueueReceive(this, &req, 0) == pdTRUE; }
+    // Production queue drain for one request (charge path only).
     String drain() {
         BleReq req;
-        assert(_takeNextRequest(req));
-        const String result = _executeChargeRequest(req, req.bapiTimeoutMs ? req.bapiTimeoutMs : 5000);
-        if (wb_stop_guard::kindOf(req.met, req.par) == wb_stop_guard::Kind::Stop)
-            _finishPriorityStop();
-        return result;
+        assert(xQueueReceive(this, &req, 0) == pdTRUE);
+        if (isChargeMethod(req.met) && chargeManaged()) return managedReply();
+        if (wb_stop_guard::kindOf(req.met, req.par) != wb_stop_guard::Kind::None)
+            return _sendChargeGuarded(req.par, 5000);
+        _chargeOrigin = ChargeOrigin::Legacy;
+        return _sendCommandDirect(req.met, req.par, 5000);
     }
 };
 

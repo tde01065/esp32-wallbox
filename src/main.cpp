@@ -507,6 +507,8 @@ void setup() {
     ArduinoOTA.begin();
     Log.println("[OTA] Ready");
 
+    // Desired-state contract: a persisted managed gateway boots denied.
+    wallboxBLE.setDesiredManaged(configMgr.get().desiredManaged);
     if (configMgr.hasBLE()) {
         const WBConfig& cfg = configMgr.get();
         wallboxBLE.begin(cfg.bleAddr.c_str());

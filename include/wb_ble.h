@@ -6,11 +6,11 @@
 #include <freertos/task.h>
 #include <freertos/semphr.h>
 #include <freertos/queue.h>
+#include <atomic>
 #include <memory>  // shared_ptr for BAPI response drain (task #104 phase 3)
 #include "bapi.h"
 #include "wb_power_boost.h"
-#include "wb_command_result.h"
-#include "wb_resume_guard.h"
+#include "wb_desired.h"
 #include "wb_stop_guard.h"
 #include "wb_session_observation.h"
 
@@ -59,8 +59,7 @@ public:
                             const char* par = "null",
                             ReplyMode replyMode = ReplyMode::FIRE_AND_FORGET,
                             TaskHandle_t waiter = nullptr,
-                            uint32_t bapiTimeoutMs = 0,
-                            const char* commandId = nullptr);
+                            uint32_t bapiTimeoutMs = 0);
 
     // 2.7.0 step 3 — fetch a previously-enqueued request's response
     // by its assigned id. Returns true and fills `out` if the
@@ -173,7 +172,6 @@ public:
     // same plugged-in code set as WallboxMQTT::publishCarConnected.
     bool carConnected();
     // isCharging(): cached r_dat.st == 1 or r_sta.charger_status == 1.
-    // Resume uses validated fresh status before skipping its policy write.
     bool isCharging();
     // schedulePaused(): manual override active (schedules / Eco-Smart suspended,
     // the Wallbox app's "Resume" state). Authoritative signal is
@@ -181,14 +179,22 @@ public:
     // without control_mode (Zentri) — on the MAX Pro gen is green energy, not a
     // flag. Single source of truth for /api/status + the gateway MQTT payload.
     bool schedulePaused();
-    // Cached optimization for already-charging starts only. Stops must always
-    // reach admission, where they can cancel an older queued positive command.
+    // Cached optimization for already-charging starts only.
     bool startStopRedundant(bool wantStart);
-    const char* chargingResumeState() const { return _resumeGuard.name(); }
-    bool chargingResumeBlocked() const { return _resumeGuard.blocksStart(); }
-    // Correlated result for a cmd/charging request that carried an id
-    // (wb_command_result.h), stamped with the current observation position.
-    String commandResultJson(const char* commandId, const char* result, const char* reason);
+    // Desired-state contract v2 (wb_desired.h, docs/desired-state-contract.md).
+    // Boot: the persisted managed flag (deny is enforced until HA allows).
+    void setDesiredManaged(bool managed);
+    // Accept or refuse a parsed cmd/desired message; `managed` receives the
+    // resulting managed flag (persist it when it changed).
+    wb_desired::Outcome applyDesired(const wb_desired::Message& msg, bool& managed);
+    // While managed, legacy charge-affecting writes are refused ("managed").
+    bool chargeManaged();
+    // w_cha, w_lck, w_mxI and s_cmode: the methods only the executor may
+    // write while managed.
+    static bool isChargeMethod(const char* met);
+    static const char* managedReply() {
+        return "{\"error\":\"managed\",\"message\":\"charging is managed by cmd/desired\"}";
+    }
     void setSessionBootId(const char* bootId);
     bool copySessionObservation(wb_session_observation::Snapshot& out);
     bool invalidateSessionObservation(wb_session_observation::Snapshot& out);
@@ -359,26 +365,16 @@ public:
 
 private:
     struct BleReq;
-    String _executeChargeRequest(const BleReq& req, uint32_t timeoutMs);
-    String _runChargeRequest(const BleReq& req, uint32_t timeoutMs);
-    const char* _positiveInterlock() const;
     bool _recentlySent(wb_stop_guard::Kind kind) const;
-    wb_session_observation::CommandGate _commandGate();
-    void _reportCommandResult(const char* commandId, const String& reply, bool committed);
-    String _sendChargeGuarded(const char* par, uint32_t timeoutMs, bool deferred = false);
-    String _resumeCharging(uint32_t timeoutMs);
-    String _reconcileResume();
-    bool _chargeCancelled() const { return _executingGeneration != _chargeGeneration.load(); }
+    // Unmanaged one-shot w_cha through the fresh-state stop guard.
+    String _sendChargeGuarded(const char* par, uint32_t timeoutMs);
     static uint64_t _chargeNowMs();
     bool _chargeTransportConnected() const;
-    bool _positiveExpired() const { return _chargeNowMs() - _executingEnqueuedAt >= kPositiveValidityMs; }
-    bool _positiveInvalid() const { return _chargeCancelled() || _positiveExpired() || !isConnected(); }
+    // Who is writing a charge method: decides the commitment check in
+    // _commitChargeDispatch (BLE task only).
+    enum class ChargeOrigin : uint8_t { Legacy, ExecutorPositive, ExecutorNegative };
+    ChargeOrigin _chargeOrigin = ChargeOrigin::Legacy;
     bool _commitChargeDispatch(const char* met, const char* par, bool transportConnected);
-    bool _takeNextRequest(BleReq& req);
-    void _finishPriorityStop();
-    void _invalidateChargeRequestsOnDisconnect();
-    void _chargeReconnected();
-    void _retainUnsentStop();
     // One periodic r_dat read, with its retry and charging-blip debounce.
     struct PolledStatus {
         String status;           // reply to cache; empty if there is nothing to store
@@ -386,24 +382,28 @@ private:
         uint64_t observedAt = 0;
     };
     PolledStatus _readPolledStatus();
-    void _observeResume(const String& status);
-    void _observeResumePolicy(const String& fresh);
     String _executePowerBoostRequest(const BleReq& req);
     wb_power_boost::Sample _readPowerBoost();
     void _storePowerBoost(const wb_power_boost::Sample& sample);
-    void _reportResumeState(bool force = false);
-    wb_resume_guard::Guard _resumeGuard;
-    wb_resume_guard::Guard::State _reportedResumeState = wb_resume_guard::Guard::State::Idle;
-    // Admission lock is held only for queue insertion/claim, never BLE I/O.
+    // Desired-state executor (wb_charge_control.cpp).
+    void _desiredTick();
+    void _runDesiredExecutor();
+    String _executeDesired(wb_desired::Action action, int currentA, bool& committed);
+    wb_session_observation::Control _desiredControl();
+    wb_desired::State _desired;               // under _reqAdmissionMutex
+    std::atomic<bool> _managedMirror{false};  // lock-free read for entry points
+    wb_desired::Memory _execMemory;           // BLE task only
+    std::atomic<bool> _desiredWake{false};    // run a status poll + executor now
+    bool _desiredAllowedSeen = false;         // BLE task: last effective permission
+    // Reported execution state, under _cacheMutex.
+    wb_desired::Execution _execution = wb_desired::Execution::Unmanaged;
+    wb_desired::Action _lastAction = wb_desired::Action::None;
+    wb_desired::ActionResult _lastActionResult = wb_desired::ActionResult::None;
+    uint64_t _lastActionAt = 0;
+    // Admission lock is held only for queue insertion/claim and the desired
+    // state, never BLE I/O.
     SemaphoreHandle_t _reqAdmissionMutex = nullptr;
-    std::atomic<uint32_t> _chargeGeneration{0};
-    uint32_t _executingGeneration = 0;
-    uint64_t _executingEnqueuedAt = 0;
-    uint32_t _recoveryGeneration = 0;
     bool _chargeWriteCommitted = false;
-    bool _stopAwaitingReconnect = false;
-    bool _chargeLinkInvalidated = false;
-    static const uint32_t kPositiveValidityMs = 15000;
     void _connect();
     void _disconnect();
     bool _authenticate();
@@ -432,10 +432,9 @@ private:
     std::atomic<State> _state{State::DISCONNECTED};
     bool _pinRequired = false;
     uint32_t _lastStopSentMs = 0;  // millis() of the last w_cha stop put on the wire (wb_stop_guard)
-    // Atomic: advisory readiness also reads the start window off the BLE task.
-    std::atomic<uint32_t> _lastStartSentMs{0}; // millis() of the last w_cha start put on the wire (wb_stop_guard)
+    uint32_t _lastStartSentMs = 0; // millis() of the last w_cha start put on the wire (wb_stop_guard)
     bool _lastStopSentValid = false;
-    std::atomic<bool> _lastStartSentValid{false};
+    bool _lastStartSentValid = false;
     bool _isZentri = false;  // set in _connect() when TruConnect module detected (#12)
     bool _meterPresent = true;  // #129: false once r_dca reports error code 4 (no meter)
     // #175: Eco-Smart (solar/green) capability. Default false — treat as
@@ -568,13 +567,8 @@ private:
         uint32_t  reqId;
         char      met[16];
         char      par[192];     // BAPI payloads are small; truncate-and-warn
-        char      commandId[wb_command_result::kMaxIdLength + 1];  // optional client id
         ReplyMode replyMode;
         TaskHandle_t waiter;    // xTaskNotify target, NULL if fire-and-forget
-        uint64_t  enqueuedAt;   // monotonic milliseconds since boot
-        uint32_t  chargeGeneration;
-        bool      blockedPositive;
-        bool      stopDeferred;
         uint32_t  bapiTimeoutMs;// step 9d: per-request BAPI timeout. 0 =
                                 // use _sendCommandDirect default (5000 ms).
                                 // Web handler sets this to match the caller's
@@ -583,9 +577,6 @@ private:
                                 // was causing 202s on slow methods like gupdc
                                 // even though the caller would have waited.
     };
-    BleReq _priorityStop = {};
-    std::atomic<bool> _priorityStopPending{false};
-    bool _priorityStopInFlight = false;
     // FreeRTOS queue handle, depth kBleReqQueueDepth.
     QueueHandle_t _reqQueue = nullptr;
     static const uint8_t kBleReqQueueDepth = 6;

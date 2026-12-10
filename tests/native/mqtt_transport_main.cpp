@@ -107,9 +107,9 @@ int main() {
         assert(commands.update(transport, millis()) == WBMqttCommandSession::Status::Pending);
         assert(queued == session * 2 + 1 && delivered == session * 2);
         assert(!commands.available());  // First legitimate command is buffered.
-        // All executable paths, including raw BAPI and recovery, use one guard.
+        // All executable paths, including raw BAPI and desired state, use one guard.
         for (const char* topic : {"wallbox/test/cmd/charging", "wallbox/test/cmd/resume_schedule",
-                                 "wallbox/test/cmd/recover_resume", "wallbox/test/config/pin",
+                                 "wallbox/test/cmd/desired", "wallbox/test/config/pin",
                                  "wallbox/test/bapi"}) {
             socket.feed(publish(topic, true, true, 150));
             assert(mqtt.loop());

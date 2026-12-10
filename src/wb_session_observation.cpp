@@ -19,35 +19,61 @@ bool sameBoost(const wb_power_boost::Sample& a, const wb_power_boost::Sample& b)
                           a.uptimeMs == b.uptimeMs && a.link == b.link);
 }
 
+// Everything but the lease countdown.
+bool sameControl(const Control& a, const Control& b) {
+    return a.managed == b.managed && strcmp(a.controller, b.controller) == 0 &&
+        a.desiredSeq == b.desiredSeq && a.chargingAllowed == b.chargingAllowed &&
+        a.currentLimitA == b.currentLimitA &&
+        (a.leaseRemainingMs < 0) == (b.leaseRemainingMs < 0) &&
+        (a.leaseRemainingMs == 0) == (b.leaseRemainingMs == 0) &&
+        sameText(a.desiredReason, b.desiredReason) && sameText(a.execution, b.execution) &&
+        sameText(a.lastAction, b.lastAction) &&
+        sameText(a.lastActionResult, b.lastActionResult) &&
+        a.hasLastAction == b.hasLastAction && a.lastActionUptimeMs == b.lastActionUptimeMs;
+}
+
+bool older(uint64_t now, uint64_t at, uint32_t maxAge) {
+    return now > at && now - at > maxAge;
+}
+
 }  // namespace
 
 void Tracker::_evaluate(uint64_t now) {
-    const char* block = nullptr;
-    if (!_snapshot.bleConnected) block = "ble_disconnected";
-    else if (_gate.block) block = _gate.block;
-    else if (!_snapshot.hasStatus) block = "status_unknown";
-    else if (now > _snapshot.statusUptimeMs &&
-             now - _snapshot.statusUptimeMs > _gate.maxStatusAgeMs) block = "status_stale";
-    else if (_snapshot.statusStarted) block = "session_started";
-    _snapshot.startBlock = block;
-    _snapshot.startReady = block == nullptr;
-    _snapshot.resumeState = _gate.resumeState;
-    _snapshot.recoveryRequired = _gate.recoveryRequired;
+    Plug plug = Plug::Unknown;
+    const int st = _rawPlugStatus;
+    if (_snapshot.bleConnected && _snapshot.hasStatus &&
+        !older(now, _snapshot.statusUptimeMs, kMaxStatusAgeMs)) {
+        if (_snapshot.protocol == Protocol::Zentri) {
+            if (st == 0) plug = Plug::Disconnected;
+            else if (st >= 1 && st <= 4) plug = Plug::Connected;
+        } else if (_snapshot.protocol == Protocol::MaxPlus) {
+            if (st == 0) plug = Plug::Disconnected;
+            else if (st == 1 || st == 2 || st == 3 || st == 4 || st == 5 ||
+                     st == 8 || st == 10 || st == 11 || st == 12 || st == 13 || st == 18)
+                plug = Plug::Connected;
+            else if (st == 6 && _lockedPlugMapping && _snapshot.hasChargerStatus &&
+                     !older(now, _snapshot.chargerStatusUptimeMs, kMaxChargerStatusAgeMs)) {
+                if (_snapshot.chargerStatus == 19) plug = Plug::Connected;
+                else if (_snapshot.chargerStatus == 6) plug = Plug::Disconnected;
+            }
+        }
+    }
+    _snapshot.plug = plug;
 }
 
-void Tracker::refresh(const CommandGate& gate, const wb_power_boost::Sample& boost, uint64_t now) {
+void Tracker::refresh(const Control& control, const wb_power_boost::Sample& boost, uint64_t now) {
     const Snapshot before = _snapshot;
-    _gate = gate;
     _snapshot.powerBoost = _snapshot.bleConnected ? boost : wb_power_boost::Sample();
+    _snapshot.control = control;
     _evaluate(now);
     const bool boostChanged = !sameBoost(before.powerBoost, _snapshot.powerBoost);
-    const bool readinessChanged = !sameText(before.startBlock, _snapshot.startBlock) ||
-        !sameText(before.resumeState, _snapshot.resumeState) ||
-        before.recoveryRequired != _snapshot.recoveryRequired;
-    if (!boostChanged && !readinessChanged) return;
+    const bool controlChanged = !sameControl(before.control, _snapshot.control);
+    const bool plugChanged = before.plug != _snapshot.plug;
+    if (!boostChanged && !controlChanged && !plugChanged) return;
     ++_snapshot.sequence;
     _snapshot.uptimeMs = now;
-    _snapshot.reason = boostChanged ? Reason::PowerBoost : Reason::Readiness;
+    _snapshot.reason = controlChanged ? Reason::Desired
+                     : boostChanged ? Reason::PowerBoost : Reason::PlugState;
 }
 
 void Tracker::link(bool connected, uint64_t now) {
@@ -73,6 +99,7 @@ void Tracker::invalidate(Reason reason, uint64_t now) {
     _snapshot.hasConfiguredCurrent = false;
     for (bool& has : _snapshot.hasPhaseCurrent) has = false;
     _snapshot.statusStarted = false;
+    _rawPlugStatus = -1;
     _evaluate(now);
 }
 
@@ -119,22 +146,9 @@ void Tracker::status(const String& json, Protocol protocol, uint64_t sampledAt, 
         _snapshot.hasPhaseCurrent[i] = phase.is<uint16_t>();
         _snapshot.phaseDeciAmps[i] = _snapshot.hasPhaseCurrent[i] ? phase.as<uint16_t>() : 0;
     }
-    // The same decisions the BLE task applies to a fresh r_dat before a START.
-    _snapshot.statusStarted = wb_stop_guard::sessionCharging(json) ||
-        wb_stop_guard::decide(wb_stop_guard::Kind::Start, false, json,
-                              protocol == Protocol::Zentri) != wb_stop_guard::Verdict::Send;
+    _snapshot.statusStarted = wb_stop_guard::sessionStarted(json);
     _snapshot.protocol = protocol;
-    const int st = _snapshot.status;
-    _snapshot.plug = Plug::Unknown;
-    if (protocol == Protocol::Zentri) {
-        if (st == 0) _snapshot.plug = Plug::Disconnected;
-        else if (st >= 1 && st <= 4) _snapshot.plug = Plug::Connected;
-    } else if (protocol == Protocol::MaxPlus) {
-        if (st == 0) _snapshot.plug = Plug::Disconnected;
-        else if (st == 1 || st == 2 || st == 3 || st == 4 || st == 5 ||
-                 st == 8 || st == 10 || st == 11 || st == 12 || st == 13 || st == 18)
-            _snapshot.plug = Plug::Connected;
-    }
+    _rawPlugStatus = _snapshot.status;
     _evaluate(now);
 }
 
@@ -144,10 +158,10 @@ void Tracker::lockStatus(const String& json, uint64_t now) {
     _snapshot.uptimeMs = now;
     _snapshot.lock = Lock::Unknown;
     _snapshot.hasChargerStatus = false;
-    _evaluate(now);  // lock state is not a START admission input
+    _snapshot.reason = Reason::InvalidLock;
     if (!_snapshot.bleConnected || deserializeJson(d, json) != DeserializationError::Ok ||
         !d.is<JsonObject>() || !d["error"].isNull() || !d["r"].is<JsonObjectConst>()) {
-        _snapshot.reason = Reason::InvalidLock;
+        _evaluate(now);
         return;
     }
     JsonVariantConst chargerStatus = d["r"]["charger_status"];
@@ -156,23 +170,17 @@ void Tracker::lockStatus(const String& json, uint64_t now) {
         _snapshot.chargerStatus = chargerStatus.as<int>();
         _snapshot.chargerStatusUptimeMs = now;
     }
-    if (!d["r"]["lock_status"].is<int>()) {
-        _snapshot.reason = Reason::InvalidLock;
-        return;
-    }
-    const int lock = d["r"]["lock_status"].as<int>();
-    if (lock != 0 && lock != 1) {
-        _snapshot.reason = Reason::InvalidLock;
-        return;
-    }
-    _snapshot.lock = lock == 1 ? Lock::Locked : Lock::Unlocked;
+    _evaluate(now);
+    JsonVariantConst lockStatus = d["r"]["lock_status"];
+    if (!lockStatus.is<int>() || (lockStatus.as<int>() != 0 && lockStatus.as<int>() != 1)) return;
+    _snapshot.lock = lockStatus.as<int>() == 1 ? Lock::Locked : Lock::Unlocked;
     _snapshot.lockUptimeMs = now;
     _snapshot.reason = Reason::LockStatus;
 }
 
 String serialize(const Snapshot& s, const char* bootId) {
     JsonDocument d;
-    d["version"] = 1;
+    d["version"] = 2;
     d["boot_id"] = bootId;
     d["sequence"] = s.sequence;
     d["uptime_ms"] = s.uptimeMs;
@@ -191,7 +199,8 @@ String serialize(const Snapshot& s, const char* bootId) {
     case Reason::Status: reason = "status"; break;
     case Reason::LockStatus: reason = "lock_status"; break;
     case Reason::InvalidLock: reason = "invalid_lock"; break;
-    case Reason::Readiness: reason = "readiness"; break;
+    case Reason::Desired: reason = "desired"; break;
+    case Reason::PlugState: reason = "plug_state"; break;
     case Reason::PowerBoost: reason = "power_boost"; break;
     }
     d["reason"] = reason;
@@ -230,11 +239,24 @@ String serialize(const Snapshot& s, const char* bootId) {
     else d["power_boost_limit_a"] = nullptr;
     if (boost.known()) d["power_boost_uptime_ms"] = boost.uptimeMs;
     else d["power_boost_uptime_ms"] = nullptr;
-    d["start_ready"] = s.startReady;
-    if (s.startBlock) d["start_blocked_reason"] = s.startBlock;
-    else d["start_blocked_reason"] = nullptr;
-    d["resume_state"] = s.resumeState;
-    d["recovery_required"] = s.recoveryRequired;
+    const Control& c = s.control;
+    d["managed"] = c.managed;
+    if (c.controller[0]) d["controller"] = c.controller;
+    else d["controller"] = nullptr;
+    d["desired_seq"] = c.desiredSeq;
+    d["charging_allowed"] = c.chargingAllowed;
+    if (c.currentLimitA > 0) d["current_limit_a"] = c.currentLimitA;
+    else d["current_limit_a"] = nullptr;
+    if (c.leaseRemainingMs >= 0) d["lease_remaining_ms"] = c.leaseRemainingMs;
+    else d["lease_remaining_ms"] = nullptr;
+    d["desired_reason"] = c.desiredReason;
+    d["execution"] = c.execution;
+    if (c.lastAction) d["last_action"] = c.lastAction;
+    else d["last_action"] = nullptr;
+    if (c.lastActionResult) d["last_action_result"] = c.lastActionResult;
+    else d["last_action_result"] = nullptr;
+    if (c.hasLastAction) d["last_action_uptime_ms"] = c.lastActionUptimeMs;
+    else d["last_action_uptime_ms"] = nullptr;
     String out;
     serializeJson(d, out);
     return out;

@@ -860,7 +860,7 @@ String wb_buildStatusJson() {
     // Single source of truth: the Integration + Add-on read this instead of
     // guessing from gen.
     json += ",\"schedule_paused\":" + String(wallboxBLE.schedulePaused() ? "true" : "false");
-    json += ",\"charging_resume\":\"" + String(wallboxBLE.chargingResumeState()) + "\"";
+    json += ",\"charging_managed\":" + String(wallboxBLE.chargeManaged() ? "true" : "false");
     json += "}";
     return json;
 }

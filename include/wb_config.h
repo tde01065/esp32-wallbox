@@ -66,6 +66,10 @@ struct WBConfig {
     // Last-seen charger firmware string (GATT 0x180A 0x2A26).
     // Used to detect Wallbox-pushed auto-OTAs across our reboots.
     String lastSeenFw;
+
+    // Desired-state contract v2: charging is managed by HA (cmd/desired).
+    // Survives reboots so a managed gateway boots denied, not unmanaged.
+    bool desiredManaged = false;
 };
 
 class ConfigManager {
@@ -117,6 +121,9 @@ public:
 
     // Reset all config to defaults
     void reset();
+
+    // Persist the desired-state managed flag (NVS write only on change).
+    void setManaged(bool managed);
 
     // ---- Last WiFi-join failure (3.0 onboarding feedback) ----
     //

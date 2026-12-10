@@ -21,6 +21,8 @@ class TestCommunicationGuard(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="wallbox-communication-") as temp:
             binary = Path(temp) / ("test.exe" if os.name == "nt" else "test")
             command = compiler + ["-std=c++11", "-Wall", "-Wextra", "-Werror"]
+            if os.environ.get("WALLBOX_SANITIZE") == "1":
+                command += ["-fsanitize=undefined,address", "-fno-sanitize-recover=all", "-g"]
             command += list(defines)
             for include in includes:
                 command += ["-I", str(include)]
@@ -48,7 +50,7 @@ class TestCommunicationGuard(unittest.TestCase):
         self.assertTrue(headers, "Existing ArduinoJson dependency required")
         self.compile_run(
             ["src/wb_session_observation.cpp", "src/wb_stop_guard.cpp",
-             "src/wb_resume_guard.cpp", "tests/native/session_observation_main.cpp"],
+             "src/wb_power_boost.cpp", "tests/native/session_observation_main.cpp"],
             [ROOT / "tests/native", ROOT / "include", headers[0]],
         )
 
