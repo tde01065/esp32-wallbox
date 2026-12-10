@@ -1,6 +1,7 @@
 #include "wb_session_observation.h"
 #include <ArduinoJson.h>
 #include <cassert>
+#include <string>
 
 using namespace wb_session_observation;
 
@@ -146,4 +147,33 @@ int main() {
     assert(!t.snapshot().hasChargerStatus && t.snapshot().lock == Lock::Unknown);
     t.lockStatus("{\"r\":{\"lock_status\":1,\"charger_status\":19}}", 133);
     assert(!t.snapshot().hasChargerStatus);
+
+    // Phase currents: from the same r_dat sample, deci-amps / 10, null if absent/invalid.
+    Tracker p;
+    assert(deserializeJson(d, serialize(p.snapshot(), "boot")).code() == DeserializationError::Ok);
+    assert(d["charger_l1_a"].isNull() && d["charger_l2_a"].isNull() && d["charger_l3_a"].isNull());
+    p.link(true, 200);
+    p.status("{\"r\":{\"st\":1,\"cp\":7.4,\"L1\":163,\"L2\":0,\"L3\":\"x\"}}",
+             Protocol::MaxPlus, 201);
+    s = p.snapshot();
+    assert(s.hasStatus && s.statusUptimeMs == 201 && s.phaseDeciAmps[0] == 163);
+    const std::string phases = serialize(s, "boot").c_str();
+    assert(phases.find("\"charger_l1_a\":16.3,") != std::string::npos);
+    assert(phases.find("\"charger_l2_a\":0,") != std::string::npos);
+    assert(phases.find("\"charger_l3_a\":null") != std::string::npos);   // invalid phase only
+    p.status("{\"r\":{\"st\":1,\"L1\":-1}}", Protocol::MaxPlus, 202);
+    assert(p.snapshot().hasStatus && !p.snapshot().hasPhaseCurrent[0] &&
+           !p.snapshot().hasPhaseCurrent[1] && !p.snapshot().hasPhaseCurrent[2]);
+    for (const char* clear : {"mqtt", "bad", "link"}) {
+        p.status("{\"r\":{\"st\":1,\"L1\":160,\"L2\":161,\"L3\":65535}}",
+                 Protocol::MaxPlus, 203);
+        assert(std::string(serialize(p.snapshot(), "boot").c_str()).find("\"charger_l3_a\":6553.5,") !=
+               std::string::npos);
+        if (clear[0] == 'm') p.invalidate(Reason::MqttConnected, 204);
+        else if (clear[0] == 'b') p.status("{}", Protocol::MaxPlus, 204);
+        else p.link(false, 204);
+        assert(deserializeJson(d, serialize(p.snapshot(), "boot")).code() == DeserializationError::Ok);
+        assert(d["charger_l1_a"].isNull() && d["charger_l2_a"].isNull() && d["charger_l3_a"].isNull());
+        if (clear[0] == 'l') p.link(true, 205);
+    }
 }

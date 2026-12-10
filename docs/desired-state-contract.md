@@ -70,6 +70,13 @@ See [session-observation.md](session-observation.md). Added fields: `managed`,
 `last_action_result`, `last_action_uptime_ms`. Removed: `start_ready`,
 `start_blocked_reason`, `resume_state`, `recovery_required`.
 
+HA load balancing uses the charger phase currents `charger_l1_a`,
+`charger_l2_a`, `charger_l3_a`: amperes (number, one decimal) = `r_dat.r.L1`–`L3`
+(deci-amperes) / 10, from the same `r_dat` sample as `status` and
+`status_uptime_ms`. Each is null when that sample has no valid nonnegative
+integer value (≤ 65535 dA), before the first status sample, and after an
+invalid status, BLE loss or MQTT reconnect.
+
 ## Executor (managed only)
 
 Level-triggered on the BLE task: after every status poll (`r_dat`, ≤ 10 s) and

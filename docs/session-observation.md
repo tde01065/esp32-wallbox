@@ -83,7 +83,8 @@ All fields in this group come from the same reply.
 
 `configured_current_a` and each phase are validated individually (a
 nonnegative integer; phases up to 65535 dA): a bad value is null without
-discarding the sample. An unreadable reply, an error reply, or an invalid
+discarding the sample. The phases are also null before the first status
+sample; HA load balancing subtracts them from the grid current per phase. An unreadable reply, an error reply, or an invalid
 `st`, `cp` or `usid` clears the whole group (`reason: invalid_status`).
 
 **`r_sta`, own timestamps** (default 30 s).
