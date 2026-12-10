@@ -61,12 +61,15 @@ guard, `stop-failed`, `recovery-required` and settlement:
 
 - **Ambiguous written STOP.** No latch drops STOP any more. A written STOP whose outcome
   is unknown is reported (`last_action_result: unacknowledged`,
-  `execution: stop_unconfirmed`). It is written again only after 15 s **and** on a
-  fresh post-write sample that still shows a started session, where the verified toggle
-  semantics make it a pause. It is never written to status 4.
+  `execution: stop_unconfirmed`). It is written again only on a sample taken at least
+  90 s after the first STOP that still shows a started session, so a first STOP that
+  takes effect late (a ~59 s delayed START was observed) is never followed by a second
+  toggle that would resume charging. This assumes a toggle takes effect within 90 s;
+  it is not a guarantee. It is never written to status 4.
 - **`recovery-required`.** Deleted. A delayed START (observed ~59 s) is handled by the
   level-triggered executor: under deny, the first started sample gets a STOP; under
-  allow no second START is written within 90 s unless charging is observed.
+  allow no second START is written within 90 s unless charging is observed, and
+  UNLOCK/START need a configured current read back after the last current write.
 - **Status 6 does not settle.** There is no settlement. Status 6 counts as locked; a
   deny is then `idle` (or `cannot_stop_queued` for 3/8/10/18) and an allow unlocks.
 - **Controller repeats STOP.** No longer needed: the gateway holds the deny itself and

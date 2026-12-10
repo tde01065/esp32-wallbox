@@ -60,8 +60,10 @@ bool WallboxBLE::_commitChargeDispatch(const char* met, const char* par, bool tr
             commit = !_desired.managed;
             break;
         case ChargeOrigin::ExecutorPositive:
-            commit = perm.allowed &&
-                (strcmp(met, bapi::MET_SET_CURRENT) != 0 || perm.currentA == atoi(par ? par : ""));
+            // Current: the latest limit. UNLOCK/START/resume: the latest limit
+            // still equals the configured current the decision observed.
+            commit = perm.allowed && perm.currentA ==
+                (strcmp(met, bapi::MET_SET_CURRENT) == 0 ? atoi(par ? par : "") : _positiveCurrentA);
             break;
         case ChargeOrigin::ExecutorNegative:
             break;
@@ -113,15 +115,16 @@ String WallboxBLE::_sendChargeGuarded(const char* par, uint32_t timeoutMs) {
 // Called once at boot, before begin() and before MQTT can deliver cmd/desired.
 void WallboxBLE::setDesiredManaged(bool managed) {
     if (!_reqAdmissionMutex) _reqAdmissionMutex = xSemaphoreCreateMutex();
-    _desired = wb_desired::boot(managed);
+    _desired = wb_desired::boot(managed, esp_random());
     _managedMirror = managed;
     _desiredWake = true;
 }
 
-wb_desired::Outcome WallboxBLE::applyDesired(const wb_desired::Message& msg, bool& managed) {
+wb_desired::Outcome WallboxBLE::applyDesired(const wb_desired::Message& msg) {
+    const uint32_t random = esp_random();
     xSemaphoreTake(_reqAdmissionMutex, portMAX_DELAY);
-    const wb_desired::Outcome outcome = wb_desired::accept(_desired, msg, _chargeNowMs());
-    managed = _desired.managed;
+    const wb_desired::Outcome outcome = wb_desired::accept(_desired, msg, _chargeNowMs(), random);
+    const bool managed = _desired.managed;
     xSemaphoreGive(_reqAdmissionMutex);
     _managedMirror = managed;
     if (outcome.result == wb_desired::Result::Accepted) _desiredWake = true;
@@ -166,8 +169,9 @@ void WallboxBLE::_runDesiredExecutor() {
         : snap.lock == wb_session_observation::Lock::Unlocked ? 0 : -1;
 
     wb_desired::observe(_execMemory, obs);
-    const wb_desired::Decision decision =
+    wb_desired::Decision decision =
         wb_desired::decide(desired.managed, perm, obs, _execMemory, now);
+    _positiveCurrentA = obs.currentA;
     auto result = wb_desired::ActionResult::None;
     if (decision.action != wb_desired::Action::None) {
         bool committed = false;
@@ -186,6 +190,23 @@ void WallboxBLE::_runDesiredExecutor() {
              decision.action == wb_desired::Action::Lock ||
              decision.action == wb_desired::Action::Unlock))
             _desiredWake = true;
+    }
+    // Verified release: nothing left to do under deny (fresh, locked, not
+    // started or queued, no toggle outcome pending). Unless a newer message
+    // arrived meanwhile, hand the charger back.
+    if (desired.releasing && decision.action == wb_desired::Action::None &&
+        decision.execution == wb_desired::Execution::Idle) {
+        const uint32_t random = esp_random();
+        xSemaphoreTake(_reqAdmissionMutex, portMAX_DELAY);
+        const bool unchanged = _desired.releasing && _desired.seq == desired.seq &&
+            strcmp(_desired.controller, desired.controller) == 0;
+        if (unchanged) wb_desired::completeRelease(_desired, random);
+        xSemaphoreGive(_reqAdmissionMutex);
+        if (unchanged) {
+            _managedMirror = false;
+            decision.execution = wb_desired::Execution::Unmanaged;
+            Log.println("[DESIRED] release verified: unmanaged");
+        }
     }
     xSemaphoreTake(_cacheMutex, portMAX_DELAY);
     _execution = decision.execution;

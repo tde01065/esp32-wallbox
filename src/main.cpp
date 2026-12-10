@@ -656,6 +656,8 @@ void loop() {
     // Run MQTT loop
     ensureSessionBootId();
     wallboxMQTT.loop();
+    // Desired-state managed flag (cmd/desired adoption, verified release): NVS on change.
+    configMgr.setManaged(wallboxBLE.chargeManaged());
     publishSessionObservation();
     // Tell the BLE task whether to queue responses for MQTT publish. When MQTT is
     // disabled / no broker (HACS-integration-only), this stays false so the BLE

@@ -2,16 +2,17 @@
 #include "wb_desired.h"
 
 #include <ArduinoJson.h>
+#include <stdio.h>
 #include <string.h>
 
 namespace wb_desired {
 
 namespace {
 
-bool validController(const char* c) {
+bool lowerHex(const char* c, size_t lo, size_t hi) {
     if (!c) return false;
     const size_t n = strlen(c);
-    if (n < 8 || n > kControllerMax) return false;
+    if (n < lo || n > hi) return false;
     for (size_t i = 0; i < n; ++i) {
         const char ch = c[i];
         if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'))) return false;
@@ -27,6 +28,18 @@ bool intIn(JsonVariantConst v, int lo, int hi, int& out) {
     return true;
 }
 
+void newEpoch(State& s, uint32_t random) {
+    char next[kAdoptionLen + 1];
+    snprintf(next, sizeof(next), "%08x", (unsigned)random);
+    if (strcmp(next, s.adoption) == 0) snprintf(next, sizeof(next), "%08x", (unsigned)(random + 1));
+    memcpy(s.adoption, next, sizeof(next));
+}
+
+void copyText(char* dst, const char* src, size_t max) {
+    strncpy(dst, src, max);
+    dst[max] = '\0';
+}
+
 }  // namespace
 
 bool parse(const char* payload, size_t len, int ceilingA, Message& out) {
@@ -38,13 +51,19 @@ bool parse(const char* payload, size_t len, int ceilingA, Message& out) {
     int v = 0;
     if (!intIn(d["v"], 2, 2, v)) return false;
     JsonVariantConst controller = d["controller"];
-    if (!controller.is<const char*>() || !validController(controller.as<const char*>()))
+    if (!controller.is<const char*>() || !lowerHex(controller.as<const char*>(), 8, kControllerMax))
+        return false;
+    JsonVariantConst adoption = d["adoption"];
+    const bool hasAdoption = !adoption.isNull();
+    if (hasAdoption && (!adoption.is<const char*>() ||
+                        !lowerHex(adoption.as<const char*>(), kAdoptionLen, kAdoptionLen)))
         return false;
     int seq = 0;
     if (!intIn(d["seq"], 1, INT32_MAX, seq)) return false;
     if (!d["managed"].is<bool>()) return false;
     Message m;
     strncpy(m.controller, controller.as<const char*>(), kControllerMax);
+    if (hasAdoption) copyText(m.adoption, adoption.as<const char*>(), kAdoptionLen);
     m.seq = static_cast<uint32_t>(seq);
     if (!d["managed"].as<bool>()) {
         m.kind = Kind::Release;
@@ -65,42 +84,81 @@ bool parse(const char* payload, size_t len, int ceilingA, Message& out) {
     return true;
 }
 
-State boot(bool persistedManaged) {
+State boot(bool persistedManaged, uint32_t random) {
     State s;
     s.managed = persistedManaged;
+    newEpoch(s, random);
     return s;
 }
 
-Outcome accept(State& s, const Message& m, uint64_t nowMs) {
+Outcome accept(State& s, const Message& m, uint64_t nowMs, uint32_t random) {
     Outcome o;
-    if (m.kind == Kind::None) return o;  // rejected:invalid
-    const bool same = s.controller[0] && strcmp(s.controller, m.controller) == 0;
-    if (m.kind != Kind::Deny && !same) {
-        o.reason = Reason::ControllerMismatch;
-        return o;
+    if (m.kind != Kind::None) {
+        const bool epoch = m.adoption[0] && strcmp(m.adoption, s.adoption) == 0;
+        const bool same = s.controller[0] && strcmp(s.controller, m.controller) == 0;
+        o.result = Result::Accepted;
+        o.reason = Reason::None;
+        if (m.kind == Kind::Deny) {
+            // Taking permission away is always safe: every deny revokes.
+            if (s.kind == Kind::Allow) s.kind = Kind::Deny;
+            s.currentA = 0;
+            s.leaseUntilMs = 0;
+            if (!epoch) {
+                o.result = Result::Ignored;
+                o.reason = Reason::AdoptionMismatch;
+            } else if (!same) {
+                // Adoption: only with the epoch the gateway currently publishes.
+                copyText(s.controller, m.controller, kControllerMax);
+                s.managed = true;
+                s.released = false;
+                newEpoch(s, random);
+            } else if (m.seq <= s.seq) {
+                o.result = Result::Ignored;
+                o.reason = Reason::Stale;
+            }
+            if (o.result == Result::Accepted) {
+                s.seq = m.seq;
+                s.kind = Kind::Deny;
+                s.releasing = false;
+            }
+        } else if (!same) {
+            o.result = Result::Rejected;
+            o.reason = Reason::ControllerMismatch;
+        } else if (!epoch) {
+            o.result = Result::Rejected;
+            o.reason = Reason::AdoptionMismatch;
+        } else if (m.seq <= s.seq) {
+            o.result = Result::Ignored;
+            o.reason = Reason::Stale;
+        } else {
+            s.seq = m.seq;
+            s.kind = m.kind;
+            s.releasing = m.kind == Kind::Release;
+            s.currentA = m.kind == Kind::Allow ? m.currentA : 0;
+            s.leaseUntilMs = m.kind == Kind::Allow ? nowMs + static_cast<uint64_t>(m.leaseS) * 1000 : 0;
+        }
     }
-    if (same && m.seq <= s.seq) {
-        o.result = Result::Ignored;
-        o.reason = Reason::Stale;
-        return o;
-    }
-    // A deny may come from any controller: it can only take permission away.
-    strncpy(s.controller, m.controller, kControllerMax);
-    s.controller[kControllerMax] = '\0';
-    s.seq = m.seq;
-    s.kind = m.kind;
-    s.managed = m.kind != Kind::Release;
-    s.currentA = m.kind == Kind::Allow ? m.currentA : 0;
-    s.leaseUntilMs = m.kind == Kind::Allow ? nowMs + static_cast<uint64_t>(m.leaseS) * 1000 : 0;
-    o.result = Result::Accepted;
-    o.reason = Reason::None;
+    memcpy(o.adoption, s.adoption, sizeof(o.adoption));
     return o;
+}
+
+void completeRelease(State& s, uint32_t random) {
+    State next;
+    next.released = true;
+    memcpy(next.adoption, s.adoption, sizeof(next.adoption));
+    newEpoch(next, random);
+    s = next;
 }
 
 Permission permission(const State& s, uint64_t nowMs) {
     Permission p;
-    if (!s.managed) return p;
-    if (!s.controller[0]) {
+    if (!s.managed) {
+        if (s.released) p.reason = DesiredReason::Released;
+        return p;
+    }
+    if (s.releasing) {
+        p.reason = DesiredReason::Releasing;
+    } else if (!s.controller[0]) {
         p.reason = DesiredReason::NoController;
     } else if (s.kind != Kind::Allow) {
         p.reason = DesiredReason::Denied;
@@ -129,6 +187,7 @@ String responseJson(const Outcome& o, const Message* msg) {
         d["controller"] = nullptr;
         d["seq"] = nullptr;
     }
+    d["adoption"] = o.adoption;
     String out;
     serializeJson(d, out);
     return out;
@@ -144,6 +203,7 @@ const char* reasonName(Reason r) {
     case Reason::Invalid: return "invalid";
     case Reason::Stale: return "stale";
     case Reason::ControllerMismatch: return "controller_mismatch";
+    case Reason::AdoptionMismatch: return "adoption_mismatch";
     }
     return nullptr;
 }
@@ -155,6 +215,8 @@ const char* desiredReasonName(DesiredReason r) {
     case DesiredReason::Denied: return "denied";
     case DesiredReason::LeaseExpired: return "lease_expired";
     case DesiredReason::NoController: return "no_controller";
+    case DesiredReason::Releasing: return "releasing";
+    case DesiredReason::Released: return "released";
     }
     return "unmanaged";
 }
@@ -166,9 +228,10 @@ bool queuedStatus(int st) {
 void observe(Memory& m, const Observation& obs) {
     if (!obs.bleConnected || !obs.hasStatus) return;
     if (m.stopValid && obs.statusAtMs > m.stopAt) {
-        // Stopped: confirmed. Still started after the window: unresolved, and
-        // a STOP to this started session pauses it, so it may be written again.
-        if (!obs.started || obs.statusAtMs - m.stopAt >= kStopRetryMs) m.stopValid = false;
+        // Stopped: confirmed. Still started on a sample taken after the
+        // settle window: the STOP did not take effect, and a STOP to this
+        // started session pauses it, so it may be written once more.
+        if (!obs.started || obs.statusAtMs - m.stopAt >= kToggleSettleMs) m.stopValid = false;
     }
     if (m.startValid && obs.statusAtMs > m.startAt && obs.started) m.startValid = false;
 }
@@ -192,6 +255,8 @@ Decision decide(bool managed, const Permission& p, const Observation& obs,
         nowMs - m.lockAt >= kLockRetryMs;
     // st 6 is the MAX "locked" status (connected or not).
     const bool locked = obs.lock == 1 || (fresh && obs.status == 6);
+    // A START/resume may still take effect until a sample after the window.
+    const bool startPending = m.startValid && obs.statusAtMs < m.startAt + kToggleSettleMs;
     d.execution = Execution::Applying;
     if (!p.allowed) {
         if (fresh && obs.started) {
@@ -207,6 +272,7 @@ Decision decide(bool managed, const Permission& p, const Observation& obs,
         if (!fresh) d.execution = Execution::StatusStale;
         else if (m.stopValid) d.execution = Execution::StopUnconfirmed;
         else if (queuedStatus(obs.status)) d.execution = Execution::CannotStopQueued;
+        else if (startPending) d.execution = Execution::StartUnconfirmed;
         else d.execution = Execution::Idle;
         return d;
     }
@@ -218,23 +284,25 @@ Decision decide(bool managed, const Permission& p, const Observation& obs,
         d.execution = Execution::StopUnconfirmed;
         return d;
     }
-    const bool currentWrittenNow = m.currentValid && m.currentWrittenA == p.currentA;
-    const bool needCurrent = obs.hasCurrent ? obs.currentA != p.currentA : !currentWrittenNow;
-    if (needCurrent) {
-        if (!currentWrittenNow || nowMs - m.currentAt >= kCurrentRetryMs) d.action = Action::SetCurrent;
+    // Only a readback taken after the last current write is evidence.
+    const bool currentObserved = obs.hasCurrent && obs.currentA == p.currentA &&
+        (!m.currentValid || obs.statusAtMs > m.currentAt);
+    if (!currentObserved) {
+        d.execution = Execution::CurrentUnconfirmed;
+        const bool written = m.currentValid && m.currentWrittenA == p.currentA;
+        if (!written || nowMs - m.currentAt >= kCurrentRetryMs) d.action = Action::SetCurrent;
         return d;
     }
     if (locked) {
         if (lockDue) d.action = Action::Unlock;
         return d;
     }
-    const bool startBlocked = m.startValid && nowMs - m.startAt < kStartBlockMs;
     if (obs.status == 4 && !obs.started) {
-        if (startBlocked) d.execution = Execution::StartUnconfirmed;
+        if (startPending) d.execution = Execution::StartUnconfirmed;
         else d.action = obs.overridePaused ? Action::Resume : Action::Start;
         return d;
     }
-    d.execution = startBlocked && !obs.started ? Execution::StartUnconfirmed : Execution::Idle;
+    d.execution = startPending && !obs.started ? Execution::StartUnconfirmed : Execution::Idle;
     return d;
 }
 
@@ -289,6 +357,7 @@ const char* executionName(Execution e) {
     case Execution::CannotStopQueued: return "cannot_stop_queued";
     case Execution::BleDisconnected: return "ble_disconnected";
     case Execution::StatusStale: return "status_stale";
+    case Execution::CurrentUnconfirmed: return "current_unconfirmed";
     }
     return "unmanaged";
 }

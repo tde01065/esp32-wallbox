@@ -16,6 +16,7 @@ wb_session_observation::Control WallboxBLE::_desiredControl() {
     const wb_desired::Permission perm = wb_desired::permission(desired, now);
     c.managed = desired.managed;
     snprintf(c.controller, sizeof(c.controller), "%s", desired.controller);
+    snprintf(c.adoption, sizeof(c.adoption), "%s", desired.adoption);
     c.desiredSeq = desired.seq;
     c.chargingAllowed = perm.allowed;
     c.currentLimitA = perm.currentA;

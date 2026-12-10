@@ -697,13 +697,9 @@ void WallboxMQTT::_handleCommand(const char* subtopic, const char* payload) {
         wb_desired::Message msg;
         const bool valid = wb_desired::parse(payload, strlen(payload),
                                              wallboxBLE.maxCurrentCeiling(), msg);
-        wb_desired::Outcome outcome;
-        if (valid) {
-            bool managed = false;
-            outcome = wallboxBLE.applyDesired(msg, managed);
-            configMgr.setManaged(managed);
-        }
-        if (!valid || outcome.result != wb_desired::Result::Accepted)
+        // An invalid payload leaves msg.kind None: rejected, epoch echoed.
+        const wb_desired::Outcome outcome = wallboxBLE.applyDesired(msg);
+        if (outcome.result != wb_desired::Result::Accepted)
             Log.printf("[DESIRED] %s: %s\n", wb_desired::resultName(outcome.result),
                        wb_desired::reasonName(outcome.reason));
         wallboxMQTT.publishResponse("desired", wb_desired::responseJson(outcome, valid ? &msg : nullptr));

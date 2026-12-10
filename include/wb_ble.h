@@ -184,10 +184,10 @@ public:
     // Desired-state contract v2 (wb_desired.h, docs/desired-state-contract.md).
     // Boot: the persisted managed flag (deny is enforced until HA allows).
     void setDesiredManaged(bool managed);
-    // Accept or refuse a parsed cmd/desired message; `managed` receives the
-    // resulting managed flag (persist it when it changed).
-    wb_desired::Outcome applyDesired(const wb_desired::Message& msg, bool& managed);
+    // Accept or refuse a parsed cmd/desired message (kind None = invalid).
+    wb_desired::Outcome applyDesired(const wb_desired::Message& msg);
     // While managed, legacy charge-affecting writes are refused ("managed").
+    // The main loop persists it (NVS, on change).
     bool chargeManaged();
     // w_cha, w_lck, w_mxI and s_cmode: the methods only the executor may
     // write while managed.
@@ -374,6 +374,7 @@ private:
     // _commitChargeDispatch (BLE task only).
     enum class ChargeOrigin : uint8_t { Legacy, ExecutorPositive, ExecutorNegative };
     ChargeOrigin _chargeOrigin = ChargeOrigin::Legacy;
+    int _positiveCurrentA = 0;  // observed configured current an UNLOCK/START relies on
     bool _commitChargeDispatch(const char* met, const char* par, bool transportConnected);
     // One periodic r_dat read, with its retry and charging-blip debounce.
     struct PolledStatus {

@@ -13,17 +13,23 @@
 
 namespace wb_desired {
 
-static const uint32_t kStopRetryMs = 15000;     // no second STOP before this, and only on a fresh started sample
-static const uint32_t kStartBlockMs = 90000;    // positive toggles blocked after a START/resume write
+// ASSUMPTION (not a guarantee): a written w_cha toggle takes effect within this
+// time or never (one START was observed ~59 s late). No second toggle in the
+// same direction is written before it, and then only on a fresh sample taken
+// after it.
+static const uint32_t kToggleSettleMs = 90000;
 static const uint32_t kCurrentRetryMs = 15000;
 static const uint32_t kLockRetryMs = 30000;
 static const uint32_t kMaxStatusAgeMs = 30000;  // older r_dat: no positive action
 static const size_t kControllerMax = 32;
+static const size_t kAdoptionLen = 8;           // gateway-issued epoch, lowercase hex
 
 enum class Kind : uint8_t { None, Deny, Allow, Release };
 enum class Result : uint8_t { Accepted, Ignored, Rejected };
-enum class Reason : uint8_t { None, Invalid, Stale, ControllerMismatch };
-enum class DesiredReason : uint8_t { Unmanaged, Allowed, Denied, LeaseExpired, NoController };
+enum class Reason : uint8_t { None, Invalid, Stale, ControllerMismatch, AdoptionMismatch };
+enum class DesiredReason : uint8_t {
+    Unmanaged, Allowed, Denied, LeaseExpired, NoController, Releasing, Released
+};
 
 struct Message {
     Kind kind = Kind::None;
@@ -31,6 +37,7 @@ struct Message {
     uint32_t seq = 0;
     int currentA = 0;
     uint32_t leaseS = 0;
+    char adoption[kAdoptionLen + 1] = {};      // empty = absent
 };
 
 // Only `managed` survives a reboot (NVS); the rest is RAM.
@@ -38,14 +45,18 @@ struct State {
     bool managed = false;
     char controller[kControllerMax + 1] = {};  // empty = none
     uint32_t seq = 0;
-    Kind kind = Kind::None;                     // last accepted kind
+    Kind kind = Kind::None;                     // last accepted kind (a revoked allow is Deny)
     int currentA = 0;
     uint64_t leaseUntilMs = 0;
+    bool releasing = false;                     // release accepted, hand-back not yet verified
+    bool released = false;                      // unmanaged by a verified release
+    char adoption[kAdoptionLen + 1] = {};       // current epoch; renewed at boot, adoption, release
 };
 
 struct Outcome {
     Result result = Result::Rejected;
     Reason reason = Reason::Invalid;
+    char adoption[kAdoptionLen + 1] = {};       // gateway epoch after the message
 };
 
 struct Permission {
@@ -58,8 +69,13 @@ struct Permission {
 // False on malformed JSON, wrong v or any field outside the contract.
 // ceilingA: the charger's maximum current (current_limit_a must not exceed it).
 bool parse(const char* payload, size_t len, int ceilingA, Message& out);
-State boot(bool persistedManaged);
-Outcome accept(State& state, const Message& msg, uint64_t nowMs);
+// `random` seeds a new adoption epoch (esp_random on the gateway).
+State boot(bool persistedManaged, uint32_t random);
+// Any deny revokes the permission, whatever the outcome. random: the epoch
+// drawn if this message adopts a controller.
+Outcome accept(State& state, const Message& msg, uint64_t nowMs, uint32_t random);
+// Verified release: unmanaged, controller cleared, seq 0, new epoch.
+void completeRelease(State& state, uint32_t random);
 Permission permission(const State& state, uint64_t nowMs);
 // <base>/response/desired body. msg is the parsed message (controller/seq are
 // echoed), or nullptr when the payload was invalid (both null).
@@ -74,7 +90,7 @@ const char* desiredReasonName(DesiredReason r);
 enum class Action : uint8_t { None, SetCurrent, Lock, Unlock, Stop, Start, Resume };
 enum class Execution : uint8_t {
     Unmanaged, Idle, Applying, StartUnconfirmed, StopUnconfirmed,
-    CannotStopQueued, BleDisconnected, StatusStale
+    CannotStopQueued, BleDisconnected, StatusStale, CurrentUnconfirmed
 };
 enum class ActionResult : uint8_t { None, Acknowledged, Unacknowledged, NotSent };
 
@@ -86,7 +102,7 @@ struct Observation {
     int status = -1;            // r_dat.st
     bool started = false;       // wb_stop_guard::sessionStarted on that sample
     bool hasCurrent = false;
-    int currentA = 0;           // r_dat.cur (configured limit)
+    int currentA = 0;           // r_dat.cur (configured limit), same sample as status
     int lock = -1;              // r_sta.lock_status: -1 unknown, 0, 1
     bool overridePaused = false;  // manual/schedule override (resume = s_cmode)
 };
@@ -100,8 +116,8 @@ struct Memory {
     bool lockValid = false;
     bool lockWritten = false;    // direction of the last lock write (true = lock)
     uint64_t lockAt = 0;
-    bool currentValid = false;
-    uint64_t currentAt = 0;
+    bool currentValid = false;   // pacing only: a written current is never evidence
+    uint64_t currentAt = 0;      // completion of the last current write
     int currentWrittenA = 0;
 };
 
@@ -112,6 +128,10 @@ struct Decision {
 
 // Fold a sample into the memory. Only samples received after a write count.
 void observe(Memory& memory, const Observation& obs);
+// Positive actions (UNLOCK/START/resume) need obs.currentA == the limit from a
+// fresh sample taken after the last current write; the glue re-checks that
+// limit against the latest permission at the dispatch commitment.
+// Under deny, Idle with no action means the hand-back may complete (release).
 Decision decide(bool managed, const Permission& permission, const Observation& obs,
                 const Memory& memory, uint64_t nowMs);
 // Record a write that may have reached the charger (acknowledged or not).

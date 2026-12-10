@@ -22,6 +22,7 @@ bool sameBoost(const wb_power_boost::Sample& a, const wb_power_boost::Sample& b)
 // Everything but the lease countdown.
 bool sameControl(const Control& a, const Control& b) {
     return a.managed == b.managed && strcmp(a.controller, b.controller) == 0 &&
+        strcmp(a.adoption, b.adoption) == 0 &&
         a.desiredSeq == b.desiredSeq && a.chargingAllowed == b.chargingAllowed &&
         a.currentLimitA == b.currentLimitA &&
         (a.leaseRemainingMs < 0) == (b.leaseRemainingMs < 0) &&
@@ -243,6 +244,7 @@ String serialize(const Snapshot& s, const char* bootId) {
     d["managed"] = c.managed;
     if (c.controller[0]) d["controller"] = c.controller;
     else d["controller"] = nullptr;
+    d["adoption"] = c.adoption;
     d["desired_seq"] = c.desiredSeq;
     d["charging_allowed"] = c.chargingAllowed;
     if (c.currentLimitA > 0) d["current_limit_a"] = c.currentLimitA;

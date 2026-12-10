@@ -19,6 +19,18 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `desired_reason`, `execution` and `last_action*`; maps `st` 6 on MAX 6.14.7
   to `plug_state`; MQTT buffer raised to 1280 bytes.
 
+### Fixed (desired-state review)
+- UNLOCK/START/resume require a configured current read back equal to the
+  limit after the last current write (`execution: current_unconfirmed`); the
+  dispatch re-checks the latest limit.
+- Adoption epoch (`adoption` in messages, observation and response): stale
+  messages of a retired controller or from before a reboot cannot restore
+  permission; any deny still revokes.
+- Release is verified by the gateway (`releasing` → `released`) after STOP and
+  LOCK took effect; the charger is handed back locked.
+- A STOP is repeated only on a started sample ≥ 90 s after the first one, so a
+  late first STOP is not toggled back.
+
 ### Removed
 - The resume guard and its recovery latch (`recovery-required`,
   `stop-failed`, settlement), `cmd/recover_resume`, correlated

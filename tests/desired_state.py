@@ -76,7 +76,7 @@ class TestDesiredState(unittest.TestCase):
     def test_executor_scenarios(self):
         for scenario in (
             "incident-2026-12-06", "power-boost-cancel", "superseded-positive",
-            "repeated-stop", "boot-managed", "link-and-stale", "legacy-paths", "release",
+            "repeated-stop", "boot-managed", "link-and-stale", "legacy-paths", "release", "current-evidence",
         ):
             with self.subTest(scenario=scenario):
                 self.assert_passes(scenario)

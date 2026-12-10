@@ -24,6 +24,7 @@ static const uint16_t kMqttBufferBytes = 1280;
 struct Control {
     bool managed = false;
     char controller[33] = {};            // empty = null
+    char adoption[9] = {};               // gateway adoption epoch (always present)
     uint32_t desiredSeq = 0;
     bool chargingAllowed = false;        // effective permission
     int currentLimitA = 0;               // 0 = null

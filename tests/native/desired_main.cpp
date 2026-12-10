@@ -32,18 +32,20 @@ const char* C1 = "c1c1c1c1c1c1c1c1";
 const char* C2 = "c2c2c2c2c2c2c2c2";
 const char* ack = "{\"r\":0}";
 
-std::string deny(const char* c, uint32_t seq) {
+// ep: the adoption epoch the message carries ("" = field absent).
+std::string head(const char* c, uint32_t seq, const std::string& ep) {
     return std::string("{\"v\":2,\"controller\":\"") + c + "\",\"seq\":" + std::to_string(seq) +
-           ",\"managed\":true,\"charging_allowed\":false}";
+           (ep.empty() ? std::string() : ",\"adoption\":\"" + ep + "\"");
 }
-std::string allow(const char* c, uint32_t seq, int a = 16, int lease = 60) {
-    return std::string("{\"v\":2,\"controller\":\"") + c + "\",\"seq\":" + std::to_string(seq) +
-           ",\"managed\":true,\"charging_allowed\":true,\"current_limit_a\":" + std::to_string(a) +
-           ",\"lease_s\":" + std::to_string(lease) + "}";
+std::string deny(const char* c, uint32_t seq, const std::string& ep) {
+    return head(c, seq, ep) + ",\"managed\":true,\"charging_allowed\":false}";
 }
-std::string release(const char* c, uint32_t seq) {
-    return std::string("{\"v\":2,\"controller\":\"") + c + "\",\"seq\":" + std::to_string(seq) +
-           ",\"managed\":false}";
+std::string allow(const char* c, uint32_t seq, const std::string& ep, int a = 16, int lease = 60) {
+    return head(c, seq, ep) + ",\"managed\":true,\"charging_allowed\":true,\"current_limit_a\":" +
+           std::to_string(a) + ",\"lease_s\":" + std::to_string(lease) + "}";
+}
+std::string release(const char* c, uint32_t seq, const std::string& ep) {
+    return head(c, seq, ep) + ",\"managed\":false}";
 }
 
 Message msgOf(const std::string& json) {
@@ -53,9 +55,11 @@ Message msgOf(const std::string& json) {
 }
 
 Outcome send(WallboxBLE& b, const std::string& json) {
-    bool managed = false;
-    return b.applyDesired(msgOf(json), managed);
+    return b.applyDesired(msgOf(json));
 }
+// The epoch the gateway currently publishes (HA reads it from the observation).
+std::string ep(const WallboxBLE& b) { return b._desired.adoption; }
+std::string ep(const State& s) { return s.adoption; }
 
 std::string st(int status, int cur = 16, const char* cp = "0") {
     return "{\"r\":{\"st\":" + std::to_string(status) + ",\"cp\":" + cp +
@@ -84,7 +88,7 @@ size_t writes(const WallboxBLE& b, const char* met) {
 
 void managedMax(WallboxBLE& b, int lock) {
     b.setDesiredManaged(false);
-    assert(send(b, deny(C1, 1)).result == Result::Accepted);
+    assert(send(b, deny(C1, 1, ep(b))).result == Result::Accepted);
     b._observeSessionLink();
     if (lock >= 0) b._observeSessionLock(lockReply(lock).c_str());
 }
@@ -92,14 +96,17 @@ void managedMax(WallboxBLE& b, int lock) {
 // ---------------- pure: parse / accept / permission ----------------
 
 void parsing() {
+    const std::string E = "0a1b2c3d";
     Message m;
-    assert(parse(allow(C1, 1).c_str(), allow(C1, 1).size(), 32, m) && m.kind == Kind::Allow);
+    assert(parse(allow(C1, 1, E).c_str(), allow(C1, 1, E).size(), 32, m) && m.kind == Kind::Allow);
     assert(m.currentA == 16 && m.leaseS == 60 && m.seq == 1 && std::strcmp(m.controller, C1) == 0);
-    assert(parse(deny(C1, 7).c_str(), deny(C1, 7).size(), 32, m) && m.kind == Kind::Deny);
-    assert(parse(release(C1, 9).c_str(), release(C1, 9).size(), 32, m) && m.kind == Kind::Release);
+    assert(std::string(m.adoption) == E);
+    assert(parse(deny(C1, 7, "").c_str(), deny(C1, 7, "").size(), 32, m) && m.kind == Kind::Deny);
+    assert(!m.adoption[0]);   // absent adoption: parsed, then refused by accept()
+    assert(parse(release(C1, 9, E).c_str(), release(C1, 9, E).size(), 32, m) && m.kind == Kind::Release);
     // Ceiling applies to current_limit_a only.
-    assert(!parse(allow(C1, 1, 20).c_str(), allow(C1, 1, 20).size(), 16, m));
-    assert(parse(allow(C1, 1, 16).c_str(), allow(C1, 1, 16).size(), 16, m));
+    assert(!parse(allow(C1, 1, E, 20).c_str(), allow(C1, 1, E, 20).size(), 16, m));
+    assert(parse(allow(C1, 1, E, 16).c_str(), allow(C1, 1, E, 16).size(), 16, m));
     const char* bad[] = {
         "", "{", "[]", "null", "{}",
         "{\"v\":1,\"controller\":\"c1c1c1c1\",\"seq\":1,\"managed\":true,\"charging_allowed\":false}",
@@ -119,6 +126,10 @@ void parsing() {
         "{\"v\":2,\"controller\":\"c1c1c1c1\",\"seq\":1,\"managed\":true,\"charging_allowed\":true,\"current_limit_a\":16,\"lease_s\":9}",
         "{\"v\":2,\"controller\":\"c1c1c1c1\",\"seq\":1,\"managed\":true,\"charging_allowed\":true,\"current_limit_a\":16,\"lease_s\":121}",
         "{\"v\":2,\"controller\":\"c1c1c1c1\",\"seq\":1,\"managed\":true,\"charging_allowed\":true,\"current_limit_a\":\"16\",\"lease_s\":60}",
+        "{\"v\":2,\"controller\":\"c1c1c1c1\",\"seq\":1,\"adoption\":\"0A1B2C3D\",\"managed\":true,\"charging_allowed\":false}",
+        "{\"v\":2,\"controller\":\"c1c1c1c1\",\"seq\":1,\"adoption\":\"0a1b2c3\",\"managed\":true,\"charging_allowed\":false}",
+        "{\"v\":2,\"controller\":\"c1c1c1c1\",\"seq\":1,\"adoption\":\"0a1b2c3d4\",\"managed\":true,\"charging_allowed\":false}",
+        "{\"v\":2,\"controller\":\"c1c1c1c1\",\"seq\":1,\"adoption\":12345678,\"managed\":true,\"charging_allowed\":false}",
     };
     for (const char* p : bad) {
         if (parse(p, std::strlen(p), 32, m) || m.kind != Kind::None) {
@@ -130,66 +141,126 @@ void parsing() {
     // Unknown keys are ignored; a release needs no permission fields.
     const char* extra = "{\"v\":2,\"controller\":\"c1c1c1c1\",\"seq\":3,\"managed\":false,\"x\":[1]}";
     assert(parse(extra, std::strlen(extra), 32, m) && m.kind == Kind::Release);
-    assert(responseJson(Outcome(), nullptr) ==
-           "{\"result\":\"rejected\",\"reason\":\"invalid\",\"controller\":null,\"seq\":null}");
-    Outcome ok;
-    ok.result = Result::Accepted;
-    ok.reason = Reason::None;
-    const Message a = msgOf(allow(C1, 4));
-    assert(responseJson(ok, &a) ==
-           "{\"result\":\"accepted\",\"reason\":null,\"controller\":\"c1c1c1c1c1c1c1c1\",\"seq\":4}");
+    // The response echoes the gateway epoch after the message.
+    State s = boot(false, 0x0a1b2c3d);
+    const Outcome invalid = accept(s, Message(), 0, 1);
+    assert(responseJson(invalid, nullptr) ==
+           "{\"result\":\"rejected\",\"reason\":\"invalid\",\"controller\":null,\"seq\":null,"
+           "\"adoption\":\"0a1b2c3d\"}");
+    const Outcome ok = accept(s, msgOf(deny(C1, 4, E)), 0, 0xffffffff);
+    const Message d4 = msgOf(deny(C1, 4, E));
+    assert(responseJson(ok, &d4) ==
+           "{\"result\":\"accepted\",\"reason\":null,\"controller\":\"c1c1c1c1c1c1c1c1\",\"seq\":4,"
+           "\"adoption\":\"ffffffff\"}");
 }
 
 void acceptance() {
-    State s = boot(false);
+    State s = boot(false, 1);
+    assert(std::string(s.adoption) == "00000001");
     assert(!permission(s, 0).allowed && permission(s, 0).reason == DesiredReason::Unmanaged);
-    // Allow without a controller (fresh boot) is a mismatch.
-    assert(accept(s, msgOf(allow(C1, 1)), 0).reason == Reason::ControllerMismatch);
-    assert(!s.managed && !s.controller[0]);
-    assert(accept(s, msgOf(deny(C1, 1)), 0).result == Result::Accepted && s.managed);
-    assert(accept(s, msgOf(allow(C1, 2)), 0).result == Result::Accepted);
-    assert(permission(s, 0).allowed && permission(s, 0).currentA == 16);
-    // Duplicate and stale.
-    Outcome o = accept(s, msgOf(allow(C1, 2)), 0);
+    // Allow without an adopted controller (fresh boot) is a mismatch.
+    assert(accept(s, msgOf(allow(C1, 1, ep(s))), 0, 2).reason == Reason::ControllerMismatch);
+    // A deny without/with a wrong epoch on an unmanaged gateway is a no-op.
+    for (const char* wrong : {"", "deadbeef"}) {
+        const Outcome o = accept(s, msgOf(deny(C1, 1, wrong)), 0, 2);
+        assert(o.result == Result::Ignored && o.reason == Reason::AdoptionMismatch);
+        assert(!s.managed && !s.controller[0] && s.seq == 0 && std::string(s.adoption) == "00000001");
+    }
+    // Adoption with the published epoch renews the epoch.
+    const std::string e1 = ep(s);
+    Outcome o = accept(s, msgOf(deny(C1, 1, e1)), 0, 2);
+    assert(o.result == Result::Accepted && s.managed && std::strcmp(s.controller, C1) == 0 && s.seq == 1);
+    assert(ep(s) == "00000002" && std::string(o.adoption) == "00000002");
+    // The pre-adoption epoch no longer authorises anything.
+    assert(accept(s, msgOf(allow(C1, 2, e1)), 0, 3).reason == Reason::AdoptionMismatch);
+    assert(accept(s, msgOf(allow(C1, 2, "")), 0, 3).reason == Reason::AdoptionMismatch);
+    assert(!permission(s, 0).allowed);
+    assert(accept(s, msgOf(allow(C1, 2, ep(s))), 0, 3).result == Result::Accepted);
+    assert(permission(s, 0).allowed && permission(s, 0).currentA == 16 && ep(s) == "00000002");
+    // Duplicate and stale allow.
+    o = accept(s, msgOf(allow(C1, 2, ep(s))), 0, 3);
+    assert(o.result == Result::Ignored && o.reason == Reason::Stale && permission(s, 0).allowed);
+    // A stale (redelivered) deny is ignored but still revokes.
+    o = accept(s, msgOf(deny(C1, 1, ep(s))), 0, 3);
     assert(o.result == Result::Ignored && o.reason == Reason::Stale);
-    o = accept(s, msgOf(deny(C1, 1)), 0);
-    assert(o.result == Result::Ignored && permission(s, 0).allowed);
+    assert(!permission(s, 0).allowed && permission(s, 0).reason == DesiredReason::Denied && s.seq == 2);
+    assert(accept(s, msgOf(allow(C1, 3, ep(s))), 0, 3).result == Result::Accepted);
     // Foreign allow / release cannot restore or release.
-    assert(accept(s, msgOf(allow(C2, 99)), 0).reason == Reason::ControllerMismatch);
-    assert(accept(s, msgOf(release(C2, 99)), 0).reason == Reason::ControllerMismatch);
-    assert(s.managed && std::strcmp(s.controller, C1) == 0 && s.seq == 2);
-    // A delayed deny from a previous controller is adopted (any deny wins).
-    o = accept(s, msgOf(deny(C2, 1)), 0);
-    assert(o.result == Result::Accepted && std::strcmp(s.controller, C2) == 0 && s.seq == 1);
-    assert(!permission(s, 0).allowed && permission(s, 0).reason == DesiredReason::Denied);
-    // The old controller's next allow is now foreign; it denies with its own id first.
-    assert(accept(s, msgOf(allow(C1, 3)), 0).reason == Reason::ControllerMismatch);
-    assert(accept(s, msgOf(deny(C1, 4)), 0).result == Result::Accepted);
-    assert(accept(s, msgOf(allow(C1, 5)), 0).result == Result::Accepted);
-    // Release: same controller, newer seq.
-    assert(accept(s, msgOf(release(C1, 5)), 0).result == Result::Ignored);
-    assert(accept(s, msgOf(release(C1, 6)), 0).result == Result::Accepted);
-    assert(!s.managed && permission(s, 0).reason == DesiredReason::Unmanaged);
-    // Persisted managed: boot denies with no controller.
-    s = boot(true);
+    assert(accept(s, msgOf(allow(C2, 99, ep(s))), 0, 3).reason == Reason::ControllerMismatch);
+    assert(accept(s, msgOf(release(C2, 99, ep(s))), 0, 3).reason == Reason::ControllerMismatch);
+    assert(s.managed && std::strcmp(s.controller, C1) == 0 && s.seq == 3 && permission(s, 0).allowed);
+    // A foreign deny with a wrong epoch revokes without adopting.
+    o = accept(s, msgOf(deny(C2, 1, "deadbeef")), 0, 3);
+    assert(o.result == Result::Ignored && o.reason == Reason::AdoptionMismatch);
+    assert(std::strcmp(s.controller, C1) == 0 && s.seq == 3 && !permission(s, 0).allowed);
+    assert(accept(s, msgOf(allow(C1, 4, ep(s))), 0, 3).result == Result::Accepted);
+    // Release: pending (denied, still managed) until the gateway verifies it.
+    assert(accept(s, msgOf(release(C1, 5, ep(s))), 0, 3).result == Result::Accepted);
     Permission p = permission(s, 0);
+    assert(s.managed && s.releasing && !p.allowed && p.reason == DesiredReason::Releasing);
+    assert(accept(s, msgOf(allow(C1, 4, ep(s))), 0, 3).reason == Reason::Stale);   // no undo
+    assert(accept(s, msgOf(deny(C1, 3, ep(s))), 0, 3).reason == Reason::Stale);
+    assert(s.releasing);
+    // A current deny from the adopted controller cancels the release.
+    assert(accept(s, msgOf(deny(C1, 6, ep(s))), 0, 3).result == Result::Accepted);
+    assert(s.managed && !s.releasing && permission(s, 0).reason == DesiredReason::Denied);
+    assert(accept(s, msgOf(release(C1, 7, ep(s))), 0, 3).result == Result::Accepted);
+    const std::string old = ep(s);
+    completeRelease(s, 9);
+    p = permission(s, 0);
+    assert(!s.managed && !s.controller[0] && s.seq == 0 && !s.releasing);
+    assert(p.reason == DesiredReason::Released && ep(s) == "00000009");
+    // Replays of the old pair after the release have no effect.
+    assert(accept(s, msgOf(allow(C1, 8, old)), 0, 10).reason == Reason::ControllerMismatch);
+    assert(accept(s, msgOf(release(C1, 8, old)), 0, 10).reason == Reason::ControllerMismatch);
+    assert(accept(s, msgOf(deny(C1, 8, old)), 0, 10).reason == Reason::AdoptionMismatch);
+    assert(!s.managed && !s.controller[0] && ep(s) == "00000009");
+    // A new epoch never repeats the current one.
+    completeRelease(s, 9);
+    assert(ep(s) == "0000000a");
+    // Persisted managed: boot denies with no controller and a fresh epoch.
+    s = boot(true, 0x1234abcd);
+    p = permission(s, 0);
     assert(!p.allowed && p.reason == DesiredReason::NoController && p.leaseRemainingMs == -1);
-    assert(accept(s, msgOf(allow(C1, 1)), 0).reason == Reason::ControllerMismatch);
+    assert(ep(s) == "1234abcd");
+    assert(accept(s, msgOf(allow(C1, 1, ep(s))), 0, 2).reason == Reason::ControllerMismatch);
+    assert(accept(s, msgOf(deny(C1, 1, "00000002")), 0, 2).reason == Reason::AdoptionMismatch);
+    assert(s.managed && !s.controller[0]);
+    assert(accept(s, msgOf(deny(C1, 1, ep(s))), 0, 2).result == Result::Accepted);
+}
+
+// F04 (review): A deny1, A allow2; B deny1 adopts B; delayed A deny1 and A
+// allow2 must not restore permission.
+void retiredController() {
+    const char* A = C1;
+    const char* B = C2;
+    State s = boot(false, 0x10);
+    const std::string e0 = ep(s);
+    assert(accept(s, msgOf(deny(A, 1, e0)), 0, 0x11).result == Result::Accepted);
+    const std::string e1 = ep(s);
+    assert(accept(s, msgOf(allow(A, 2, e1)), 0, 0x12).result == Result::Accepted);
+    assert(accept(s, msgOf(deny(B, 1, e1)), 0, 0x12).result == Result::Accepted);
+    assert(std::strcmp(s.controller, B) == 0 && ep(s) == "00000012");
+    assert(accept(s, msgOf(deny(A, 1, e0)), 0, 0x13).reason == Reason::AdoptionMismatch);
+    assert(accept(s, msgOf(allow(A, 2, e1)), 0, 0x13).reason == Reason::ControllerMismatch);
+    // Even a delayed A deny carrying the epoch it saw cannot adopt A back.
+    assert(accept(s, msgOf(deny(A, 3, e1)), 0, 0x13).reason == Reason::AdoptionMismatch);
+    assert(std::strcmp(s.controller, B) == 0 && s.seq == 1 && !permission(s, 0).allowed);
 }
 
 void lease() {
     // Lease counted from receipt, across the 32-bit millis() wrap.
-    State s = boot(false);
+    State s = boot(false, 1);
     const uint64_t t = 0xFFFFFFFFULL - 4000;
-    accept(s, msgOf(deny(C1, 1)), t);
-    accept(s, msgOf(allow(C1, 2, 10, 10)), t);
+    accept(s, msgOf(deny(C1, 1, ep(s))), t, 2);
+    accept(s, msgOf(allow(C1, 2, ep(s), 10, 10)), t, 3);
     Permission p = permission(s, t + 9999);
     assert(p.allowed && p.leaseRemainingMs == 1 && p.currentA == 10);
     p = permission(s, t + 10000);
     assert(!p.allowed && p.reason == DesiredReason::LeaseExpired && p.leaseRemainingMs == 0);
     assert(p.currentA == 0);
     // A newer allow renews.
-    accept(s, msgOf(allow(C1, 3, 10, 120)), t + 20000);
+    accept(s, msgOf(allow(C1, 3, ep(s), 10, 120)), t + 20000, 3);
     assert(permission(s, t + 139999).allowed && !permission(s, t + 140000).allowed);
 }
 
@@ -248,7 +319,7 @@ void decisions() {
     stale.lock = 0;
     assert(decide(true, no, stale, m, now).action == Action::Lock);   // negative needs no fresh r_dat
 
-    // Repeated STOP: only after the window and on a fresh post-write started sample.
+    // Repeated STOP (O01): only on a started sample taken after the settle window.
     Memory sm;
     recordWrite(sm, Action::Stop, 0, now);
     Observation still = fresh(1, true, 1);
@@ -263,15 +334,31 @@ void decisions() {
     before.statusAtMs = now - 1;   // a sample from before the write never counts
     observe(sm, before);
     assert(sm.stopValid);
-    still.statusAtMs = now + kStopRetryMs;
+    for (uint64_t at : {15000ULL, 40000ULL, kToggleSettleMs - 1ULL}) {   // a late STOP may still pause
+        still.statusAtMs = now + at;
+        observe(sm, still);
+        d = decide(true, no, still, sm, now + at);
+        assert(sm.stopValid && d.action == Action::None && d.execution == Execution::StopUnconfirmed);
+    }
+    still.statusAtMs = now + kToggleSettleMs;
     observe(sm, still);
-    assert(!sm.stopValid && decide(true, no, still, sm, now + kStopRetryMs).action == Action::Stop);
+    assert(!sm.stopValid && decide(true, no, still, sm, now + kToggleSettleMs).action == Action::Stop);
     Memory stopped;
     recordWrite(stopped, Action::Stop, 0, now);
     Observation paused = fresh(4, false, 1);
     paused.statusAtMs = now + 1;
     observe(stopped, paused);
     assert(!stopped.stopValid && decide(true, no, paused, stopped, now + 1).execution == Execution::Idle);
+    // Deny after a START write: not idle (a release cannot complete) until a
+    // not-started sample after the settle window.
+    Memory started;
+    recordWrite(started, Action::Start, 0, now);
+    Observation quiet = fresh(4, false, 1);
+    quiet.statusAtMs = now + 60000;
+    d = decide(true, no, quiet, started, now + 60000);
+    assert(d.action == Action::None && d.execution == Execution::StartUnconfirmed);
+    quiet.statusAtMs = now + kToggleSettleMs;
+    assert(decide(true, no, quiet, started, now + kToggleSettleMs).execution == Execution::Idle);
 
     // Allow: current first (also reductions, also while locked or charging).
     assert(decide(true, allowed(8), fresh(4, false, 1, 16), m, now).action == Action::SetCurrent);
@@ -279,9 +366,28 @@ void decisions() {
     Observation noCur = fresh(4, false, 0);
     noCur.hasCurrent = false;
     assert(decide(true, allowed(), noCur, m, now).action == Action::SetCurrent);
+    // F03: a written current (acknowledged or not) is never evidence; only a
+    // readback from a sample after the write is.
     Memory cm;
     recordWrite(cm, Action::SetCurrent, 16, now);
-    assert(decide(true, allowed(), noCur, cm, now + 1000).action == Action::Start);  // written, no readback
+    noCur.statusAtMs = now + 1000;
+    d = decide(true, allowed(), noCur, cm, now + 1000);                        // missing readback
+    assert(d.action == Action::None && d.execution == Execution::CurrentUnconfirmed);
+    Observation oldCur = fresh(4, false, 0, 10);                               // written, not applied yet
+    oldCur.statusAtMs = now + 1000;
+    d = decide(true, allowed(), oldCur, cm, now + 1000);
+    assert(d.action == Action::None && d.execution == Execution::CurrentUnconfirmed);
+    oldCur.statusAtMs = now + kCurrentRetryMs;
+    assert(decide(true, allowed(), oldCur, cm, now + kCurrentRetryMs).action == Action::SetCurrent);
+    Observation preWrite = fresh(4, false, 0, 16);                             // equal, but not after the write
+    preWrite.statusAtMs = now;
+    assert(decide(true, allowed(), preWrite, cm, now + 1000).execution == Execution::CurrentUnconfirmed);
+    Observation readback = fresh(4, false, 0, 16);
+    readback.statusAtMs = now + 1;
+    assert(decide(true, allowed(), readback, cm, now + 1000).action == Action::Start);
+    // Superseded higher current: configured 10, limit now 8: current first, no unlock.
+    d = decide(true, allowed(8), fresh(4, false, 1, 10), m, now);
+    assert(d.action == Action::SetCurrent && d.execution == Execution::CurrentUnconfirmed);
     assert(decide(true, allowed(8), fresh(4, false, 0, 16), cm, now + 1000).action == Action::SetCurrent);
     Memory cm8;
     recordWrite(cm8, Action::SetCurrent, 8, now);
@@ -315,8 +421,8 @@ void decisions() {
     waiting.status = 10;
     assert(decide(true, allowed(), waiting, st4, now + 59000).execution == Execution::StartUnconfirmed);
     waiting.status = 4;
-    waiting.statusAtMs = now + kStartBlockMs;
-    assert(decide(true, allowed(), waiting, st4, now + kStartBlockMs).action == Action::Start);
+    waiting.statusAtMs = now + kToggleSettleMs;
+    assert(decide(true, allowed(), waiting, st4, now + kToggleSettleMs).action == Action::Start);
     Observation charging = fresh(1, true, 0);
     charging.statusAtMs = now + 20000;
     observe(st4, charging);
@@ -351,10 +457,10 @@ void decisions() {
 int incidentReplay() {
     WallboxBLE b;
     managedMax(b, 0);
-    assert(send(b, allow(C1, 2)).result == Result::Accepted);
+    assert(send(b, allow(C1, 2, ep(b))).result == Result::Accepted);
     b.poll(st(10).c_str());                                   // queued: nothing to do
     assert(b.wire.size() == 1 && execution(b) == "idle");
-    assert(send(b, deny(C1, 3)).result == Result::Accepted);
+    assert(send(b, deny(C1, 3, ep(b))).result == Result::Accepted);
     assert(b._desiredWake.exchange(false));
     b.expect("w_lck", "1", ack);
     b.expect("r_sta", "null", lockReply(1).c_str());
@@ -386,9 +492,9 @@ int incidentReplay() {
 int boostCancel() {
     WallboxBLE b;
     managedMax(b, 0);
-    send(b, allow(C1, 2));
+    send(b, allow(C1, 2, ep(b)));
     b.poll(st(10).c_str());
-    send(b, deny(C1, 3));
+    send(b, deny(C1, 3, ep(b)));
     b.expect("w_lck", "1", ack);
     b.expect("r_sta", "null", lockReply(1).c_str());
     b.poll(st(10).c_str());
@@ -402,7 +508,7 @@ int boostCancel() {
     b.poll(st(6).c_str());                                    // replugged, locked
     assert(b._sessionObservation.snapshot().plug == obs::Plug::Connected);
     assert(execution(b) == "idle" && writes(b, "w_cha") == 0);
-    send(b, allow(C1, 4, 10, 120));
+    send(b, allow(C1, 4, ep(b), 10, 120));
     b.expect("w_mxI", "10", ack);
     b.poll(st(6).c_str());
     b.expect("w_lck", "0", ack);
@@ -425,9 +531,9 @@ int superseded() {
     // A deny between the decision and the write cancels a START (not_sent).
     WallboxBLE b;
     managedMax(b, 0);
-    send(b, allow(C1, 2));
+    send(b, allow(C1, 2, ep(b)));
     b.expect("r_dat", "null", st(4).c_str());
-    b.beforeCommit = [&b] { assert(send(b, deny(C1, 3)).result == Result::Accepted); };
+    b.beforeCommit = [&b] { assert(send(b, deny(C1, 3, ep(b))).result == Result::Accepted); };
     b.poll(st(4).c_str());
     assert(writes(b, "w_cha") == 0 && lastResult(b) == "not_sent");
     assert(!b._execMemory.startValid);
@@ -435,8 +541,8 @@ int superseded() {
     b.expect("r_sta", "null", lockReply(1).c_str());
     b.poll(st(4).c_str());
     // A newer allow with another current cancels the older current write.
-    send(b, allow(C1, 4, 16));
-    b.beforeCommit = [&b] { send(b, allow(C1, 5, 8)); };
+    send(b, allow(C1, 4, ep(b), 16));
+    b.beforeCommit = [&b] { send(b, allow(C1, 5, ep(b), 8)); };
     b.poll(st(4, 32).c_str());
     assert(writes(b, "w_mxI") == 0 && lastResult(b) == "not_sent");
     b.expect("w_mxI", "8", ack);
@@ -451,21 +557,22 @@ int superseded() {
     return 0;
 }
 
+// O01: a STOP is never repeated while it may still take effect (settle window).
 int repeatedStop() {
+    // Unacknowledged STOP, still started: one repeat, only after the window.
     WallboxBLE b;
     managedMax(b, 1);
     b.expect("r_dat", "null", st(2).c_str());
     b.expect("w_cha", "2", "");                               // written, no reply
     b.poll(st(2).c_str());
     assert(lastResult(b) == "unacknowledged");
-    nativeNow += 10000;
-    b.poll(st(2).c_str());
-    assert(execution(b) == "stop_unconfirmed" && writes(b, "w_cha") == 1);
-    nativeNow += 5000;                                        // window over, still started
-    b.expect("r_dat", "null", st(4).c_str());                 // ...but paused by now
-    b.poll(st(2).c_str());
-    assert(writes(b, "w_cha") == 1 && lastResult(b) == "not_sent");
-    nativeNow += 10000;
+    const uint64_t stopAt = nativeNow;
+    while (nativeNow + 10000 < stopAt + kToggleSettleMs) {
+        nativeNow += 10000;
+        b.poll(st(2).c_str());
+        assert(execution(b) == "stop_unconfirmed" && writes(b, "w_cha") == 1);
+    }
+    nativeNow += 10000;                                       // first sample after the window
     b.expect("r_dat", "null", st(2).c_str());
     b.expect("w_cha", "2", ack);
     b.poll(st(2).c_str());
@@ -473,6 +580,63 @@ int repeatedStop() {
     nativeNow += 10000;
     b.poll(st(4).c_str());
     assert(execution(b) == "idle" && b.expected.empty());
+
+    // A first STOP that takes effect late (40 s): no second STOP, ever.
+    WallboxBLE c;
+    managedMax(c, 1);
+    c.expect("r_dat", "null", st(2).c_str());
+    c.expect("w_cha", "2", ack);
+    c.poll(st(2).c_str());
+    for (int i = 1; i <= 12; ++i) {
+        nativeNow += 10000;
+        c.poll(st(i < 4 ? 2 : 4).c_str());
+        assert(writes(c, "w_cha") == 1);
+        assert(execution(c) == (i < 4 ? "stop_unconfirmed" : "idle"));
+    }
+    assert(c.expected.empty());
+    return 0;
+}
+
+// F03: UNLOCK/START only on an observed configured current equal to the
+// latest limit, read back after the last current write.
+int currentEvidence() {
+    WallboxBLE b;
+    managedMax(b, 1);
+    send(b, allow(C1, 2, ep(b), 16));
+    b.expect("w_mxI", "16", "");                              // unacknowledged
+    b.poll(st(4, 10).c_str());
+    assert(lastResult(b) == "unacknowledged" && execution(b) == "current_unconfirmed");
+    nativeNow += 10000;
+    b.poll(st(4, 10).c_str());                                // not applied yet, paced
+    assert(writes(b, "w_mxI") == 1 && writes(b, "w_lck") == 0);
+    assert(execution(b) == "current_unconfirmed");
+    nativeNow += 10000;
+    b.expect("w_mxI", "16", ack);                             // acknowledged, still not applied
+    b.poll(st(4, 10).c_str());
+    b.poll(st(4, 10).c_str());
+    assert(writes(b, "w_mxI") == 2 && writes(b, "w_lck") == 0);
+    // Readback 16; the limit drops to 8 before the UNLOCK commitment.
+    nativeNow += 10000;
+    b.beforeCommit = [&b] { send(b, allow(C1, 3, ep(b), 8)); };
+    b.poll(st(4, 16).c_str());
+    assert(writes(b, "w_lck") == 0 && lastResult(b) == "not_sent");
+    // Configured 16 > limit 8: current first, then unlock on readback 8.
+    b.expect("w_mxI", "8", ack);
+    b.poll(st(4, 16).c_str());
+    b.expect("w_lck", "0", ack);
+    b.expect("r_sta", "null", lockReply(0).c_str());
+    b.poll(st(4, 8).c_str());
+    // The limit drops to 6 between the START decision and its commitment.
+    b.expect("r_dat", "null", st(4, 8).c_str());
+    b.beforeCommit = [&b] { send(b, allow(C1, 4, ep(b), 6)); };
+    b.poll(st(4, 8).c_str());
+    assert(writes(b, "w_cha") == 0 && lastResult(b) == "not_sent" && !b._execMemory.startValid);
+    b.expect("w_mxI", "6", ack);
+    b.poll(st(4, 8).c_str());
+    b.expect("r_dat", "null", st(4, 6).c_str());
+    b.expect("w_cha", "1", ack);
+    b.poll(st(4, 6).c_str());
+    assert(writes(b, "w_cha") == 1 && b.expected.empty());
     return 0;
 }
 
@@ -498,7 +662,7 @@ int bootManaged() {
 int linkAndStale() {
     WallboxBLE b;
     managedMax(b, 1);
-    send(b, allow(C1, 2));
+    send(b, allow(C1, 2, ep(b)));
     b.expect("w_lck", "0", ack);
     b.expect("r_sta", "null", lockReply(0).c_str());
     b.poll(st(4).c_str());
@@ -512,7 +676,7 @@ int linkAndStale() {
     // Lease expiry wakes the executor without a message.
     b.connected = true;
     b._observeSessionLink();
-    send(b, allow(C1, 3, 16, 10));
+    send(b, allow(C1, 3, ep(b), 16, 10));
     b._runDesiredExecutor();
     b._desiredWake = false;
     b._desiredTick();
@@ -541,7 +705,7 @@ int legacyPaths() {
     assert(b.drain() == ack);
     // Managed: every charge entry point (they consult the global) is refused.
     wallboxBLE.setDesiredManaged(false);
-    send(wallboxBLE, deny(C1, 1));
+    send(wallboxBLE, deny(C1, 1, ep(wallboxBLE)));
     for (const char* action : {"start", "stop", "resume", "lock", "unlock", "current"}) {
         p = wb_cmd::buildCommand(action, "16", "", "", "");
         assert(p.outcome == wb_cmd::Plan::RESPOND && p.statusCode == 409);
@@ -564,25 +728,142 @@ int legacyPaths() {
     WallboxBLE q;
     q.setDesiredManaged(false);
     assert(q.enqueueRequest("w_mxI", "6") != 0);
-    send(q, deny(C1, 1));
+    send(q, deny(C1, 1, ep(q)));
     assert(q.drain() == WallboxBLE::managedReply() && q.wire.empty());
     // Managed flips between the drain check and the write: refused at the commitment.
     WallboxBLE r;
     r.setDesiredManaged(false);
     assert(r.enqueueRequest("w_lck", "0") != 0);
-    r.beforeCommit = [&r] { send(r, deny(C1, 1)); };
+    r.beforeCommit = [&r] { send(r, deny(C1, 1, ep(r))); };
     assert(r.drain().empty() && r.wire.empty());
     assert(b.expected.empty());
     return 0;
 }
 
+bool released(WallboxBLE& b) {
+    return !b.chargeManaged() && std::string(control(b).desiredReason) == "released" &&
+           execution(b) == "unmanaged" && !b._desired.controller[0];
+}
+
+// F05: a release is verified by the gateway before the charger is handed back.
 int releaseScenario() {
-    WallboxBLE b;
-    managedMax(b, 1);
-    send(b, release(C1, 2));
-    assert(!b.chargeManaged() && execution(b) == "unmanaged");
-    b.poll(st(1).c_str());                                    // nothing enforced any more
-    assert(b.wire.size() == 1);
+    {   // Release while charging: STOP, LOCK, then released.
+        WallboxBLE b;
+        managedMax(b, 0);
+        send(b, allow(C1, 2, ep(b)));
+        b.poll(st(1, 16, "7").c_str());
+        assert(execution(b) == "idle");
+        const std::string before = ep(b);
+        assert(send(b, release(C1, 3, ep(b))).result == Result::Accepted);
+        assert(b.chargeManaged() && std::string(control(b).desiredReason) == "releasing");
+        b.expect("r_dat", "null", st(1, 16, "7").c_str());
+        b.expect("w_cha", "2", ack);
+        b.poll(st(1, 16, "7").c_str());
+        assert(b.chargeManaged() && writes(b, "w_cha") == 1);
+        nativeNow += 10000;
+        b.expect("r_dat", "null", st(4).c_str());             // st 1 -> 4 blip confirm
+        b.expect("w_lck", "1", ack);
+        b.expect("r_sta", "null", lockReply(1).c_str());
+        b.poll(st(4).c_str());
+        assert(b.chargeManaged());
+        b.poll(st(4).c_str());
+        assert(released(b) && ep(b) != before && b.expected.empty());
+        // Replays of the old pair cannot undo the release.
+        assert(send(b, allow(C1, 4, before)).reason == Reason::ControllerMismatch);
+        assert(send(b, deny(C1, 4, before)).reason == Reason::AdoptionMismatch);
+        assert(!b.chargeManaged());
+        b.poll(st(1).c_str());                                // nothing enforced any more
+        assert(writes(b, "w_cha") == 1 && b.expected.empty());
+    }
+    {   // st 2 (started, locked): STOP, then released.
+        WallboxBLE b;
+        managedMax(b, 1);
+        send(b, release(C1, 2, ep(b)));
+        b.expect("r_dat", "null", st(2).c_str());
+        b.expect("w_cha", "2", ack);
+        b.poll(st(2).c_str());
+        assert(b.chargeManaged());
+        nativeNow += 10000;
+        b.poll(st(4).c_str());
+        assert(released(b) && b.expected.empty());
+    }
+    {   // Power Boost queued (st 10/3): remains releasing until resolved.
+        WallboxBLE b;
+        managedMax(b, 1);
+        send(b, release(C1, 2, ep(b)));
+        for (int q : {10, 3, 10}) {
+            nativeNow += 10000;
+            b.poll(st(q).c_str());
+            assert(b.chargeManaged() && execution(b) == "cannot_stop_queued");
+        }
+        nativeNow += 10000;
+        b.poll(st(0).c_str());
+        assert(released(b) && b.wire.size() == 4);
+    }
+    {   // START written, not yet effective: releasing until a not-started
+        // sample after the settle window.
+        WallboxBLE b;
+        managedMax(b, 0);
+        send(b, allow(C1, 2, ep(b)));
+        b.expect("r_dat", "null", st(4).c_str());
+        b.expect("w_cha", "1", ack);
+        b.poll(st(4).c_str());
+        const uint64_t startAt = nativeNow;
+        send(b, release(C1, 3, ep(b)));
+        b.expect("w_lck", "1", ack);
+        b.expect("r_sta", "null", lockReply(1).c_str());
+        b.poll(st(4).c_str());
+        while (nativeNow + 10000 < startAt + kToggleSettleMs) {
+            nativeNow += 10000;
+            b.poll(st(4).c_str());
+            assert(b.chargeManaged() && execution(b) == "start_unconfirmed");
+        }
+        nativeNow += 10000;
+        b.poll(st(4).c_str());
+        assert(released(b) && writes(b, "w_cha") == 1 && b.expected.empty());
+    }
+    {   // STOP unconfirmed: releasing until the STOP is resolved.
+        WallboxBLE b;
+        managedMax(b, 1);
+        send(b, release(C1, 2, ep(b)));
+        b.expect("r_dat", "null", st(2).c_str());
+        b.expect("w_cha", "2", "");
+        b.poll(st(2).c_str());
+        nativeNow += 10000;
+        b.poll(st(2).c_str());
+        assert(b.chargeManaged() && execution(b) == "stop_unconfirmed");
+        nativeNow += 10000;
+        b.poll(st(4).c_str());
+        assert(released(b) && b.expected.empty());
+    }
+    {   // Stale or missing status, BLE down: releasing; a deny cancels it.
+        WallboxBLE b;
+        managedMax(b, 1);
+        send(b, release(C1, 2, ep(b)));
+        b._runDesiredExecutor();                              // no r_dat yet
+        assert(b.chargeManaged() && execution(b) == "status_stale");
+        b.poll(st(4).c_str());
+        assert(released(b));
+        WallboxBLE c;
+        managedMax(c, 1);
+        c.poll(st(4).c_str());
+        send(c, release(C1, 2, ep(c)));
+        nativeNow += kMaxStatusAgeMs + 1;
+        c._observeSessionLock(lockReply(1).c_str());          // lock fresh, status stale
+        c._runDesiredExecutor();
+        assert(c.chargeManaged() && execution(c) == "status_stale");
+        c.connected = false;
+        c._observeSessionLink();
+        c._runDesiredExecutor();
+        assert(c.chargeManaged() && execution(c) == "ble_disconnected");
+        assert(send(c, deny(C1, 3, ep(c))).result == Result::Accepted);
+        assert(c.chargeManaged() && std::string(control(c).desiredReason) == "denied");
+        c.connected = true;
+        c._observeSessionLink();
+        c._observeSessionLock(lockReply(1).c_str());          // a new link needs a new lock read
+        c.poll(st(4).c_str());
+        assert(c.chargeManaged() && execution(c) == "idle" && c.expected.empty());
+    }
     assert(wb_cmd::buildCommand("lock", "", "", "", "").outcome == wb_cmd::Plan::ENQUEUE);
     return 0;
 }
@@ -590,7 +871,7 @@ int releaseScenario() {
 void observationV2() {
     WallboxBLE b;
     managedMax(b, 1);
-    send(b, allow(C1, 2, 10, 60));
+    send(b, allow(C1, 2, ep(b), 10, 60));
     b.expect("w_lck", "0", ack);
     b.expect("r_sta", "null", lockReply(0).c_str());
     b.poll(st(4, 10).c_str());
@@ -600,7 +881,9 @@ void observationV2() {
     assert(deserializeJson(d, obs::serialize(s, "boot")) == DeserializationError::Ok);
     assert(d["version"] == 2 && d["managed"] == true && d["controller"] == C1);
     assert(d["desired_seq"] == 2 && d["charging_allowed"] == true && d["current_limit_a"] == 10);
-    assert(d["lease_remaining_ms"] == 60000 && d["desired_reason"] == "allowed");
+    const int64_t lease = d["lease_remaining_ms"].as<int64_t>();
+    assert(lease > 59900 && lease <= 60000 && d["desired_reason"] == "allowed");
+    assert(d["adoption"] == ep(b) && ep(b).size() == 8);
     assert(d["execution"] == "applying" && d["last_action"] == "unlock");
     assert(d["last_action_result"] == "acknowledged" && d["last_action_uptime_ms"] == nativeNow);
     for (const char* removed : {"start_ready", "start_blocked_reason", "resume_state",
@@ -610,7 +893,7 @@ void observationV2() {
     const uint64_t seq = s.sequence;
     nativeNow += 1000;
     assert(b.copySessionObservation(s) && s.sequence == seq);
-    send(b, deny(C1, 3));
+    send(b, deny(C1, 3, ep(b)));
     assert(b.copySessionObservation(s) && s.sequence == seq + 1);
     assert(s.reason == obs::Reason::Desired && !s.control.chargingAllowed);
     assert(s.control.currentLimitA == 0 && s.control.leaseRemainingMs == -1);
@@ -662,7 +945,8 @@ void sizes() {
     c.currentLimitA = 32;
     c.leaseRemainingMs = INT64_MAX;
     c.desiredReason = "lease_expired";
-    c.execution = "cannot_stop_queued";
+    c.execution = "current_unconfirmed";
+    std::memset(c.adoption, 'f', kAdoptionLen);
     c.lastAction = "current";
     c.lastActionResult = "unacknowledged";
     c.hasLastAction = true;
@@ -672,7 +956,8 @@ void sizes() {
     std::memset(m.controller, 'f', kControllerMax);
     m.seq = INT32_MAX;
     Outcome o;
-    o.reason = Reason::ControllerMismatch;
+    o.reason = Reason::AdoptionMismatch;
+    std::memset(o.adoption, 'f', kAdoptionLen);
     const size_t response = responseJson(o, &m).size();
     std::printf("observation_max_bytes=%zu response_max_bytes=%zu\n", observation, response);
     // PubSubClient::publish: header (5) + topic length (2) + topic + payload
@@ -684,6 +969,53 @@ void sizes() {
 
 // ---------------- cross-component contract vectors ----------------
 
+uint32_t epochOf(JsonObjectConst o) {
+    const char* hex = o["new_adoption"] | "0";
+    return static_cast<uint32_t>(std::strtoul(hex, nullptr, 16));
+}
+
+bool has(JsonObjectConst o, const char* key) { return !o[key].isUnbound(); }
+
+bool matches(const char* actual, JsonVariantConst want) {
+    if (want.isNull()) return actual == nullptr || !actual[0];
+    return actual && std::strcmp(actual, want.as<const char*>()) == 0;
+}
+
+// One step: deliver `message` (or the gateway event) and check every key
+// present in `expect`.
+bool step(State& s, JsonObjectConst st) {
+    const uint64_t now = st["now_ms"].as<uint64_t>();
+    Outcome o;
+    if (st["event"] == "release_verified") {
+        completeRelease(s, epochOf(st));
+        o.result = Result::Accepted;
+        o.reason = Reason::None;
+    } else {
+        std::string payload;
+        serializeJson(st["message"], payload);
+        Message m;
+        parse(payload.c_str(), payload.size(), 32, m);
+        o = accept(s, m, now, epochOf(st));
+    }
+    JsonObjectConst e = st["expect"];
+    const uint64_t check = st["check_ms"].is<uint64_t>() ? st["check_ms"].as<uint64_t>() : now;
+    const Permission p = permission(s, check);
+    bool ok = true;
+    if (e["result"].is<const char*>()) ok &= matches(resultName(o.result), e["result"]);
+    if (has(e, "reason")) ok &= matches(reasonName(o.reason), e["reason"]);
+    if (has(e, "managed")) ok &= s.managed == e["managed"].as<bool>();
+    if (has(e, "controller")) ok &= matches(s.controller, e["controller"]);
+    if (has(e, "seq")) ok &= s.seq == e["seq"].as<uint32_t>();
+    if (has(e, "adoption")) ok &= matches(s.adoption, e["adoption"]);
+    if (has(e, "charging_allowed")) ok &= p.allowed == e["charging_allowed"].as<bool>();
+    if (has(e, "desired_reason")) ok &= matches(desiredReasonName(p.reason), e["desired_reason"]);
+    if (!ok)
+        std::fprintf(stderr, "  step failed: %s %s managed=%d controller=%s seq=%u adoption=%s reason=%s\n",
+                     resultName(o.result), reasonName(o.reason) ? reasonName(o.reason) : "null",
+                     s.managed, s.controller, s.seq, s.adoption, desiredReasonName(p.reason));
+    return ok;
+}
+
 int vectors(const char* path) {
     std::ifstream in(path);
     if (!in) return 3;
@@ -692,37 +1024,25 @@ int vectors(const char* path) {
     JsonDocument doc;
     if (deserializeJson(doc, text.str()) != DeserializationError::Ok) return 3;
     JsonArrayConst list = doc["vectors"].as<JsonArrayConst>();
-    if (list.size() < 10) return 3;
+    if (list.size() < 12) return 3;
     int failures = 0;
     for (JsonObjectConst v : list) {
         JsonObjectConst before = v["state_before"];
-        State s = boot(before["managed"].as<bool>());
+        State s = boot(before["managed"].as<bool>(),
+                       static_cast<uint32_t>(std::strtoul(before["adoption"] | "0", nullptr, 16)));
         if (before["controller"].is<const char*>()) {
             std::snprintf(s.controller, sizeof(s.controller), "%s", before["controller"].as<const char*>());
             s.kind = Kind::Deny;
         }
         s.seq = before["seq"].as<uint32_t>();
-        std::string payload;
-        serializeJson(v["message"], payload);
-        const uint64_t now = v["now_ms"].as<uint64_t>();
-        Message m;
-        Outcome o;
-        if (parse(payload.c_str(), payload.size(), 32, m)) o = accept(s, m, now);
-        JsonObjectConst e = v["expect"];
-        const uint64_t check = v["check_ms"].is<uint64_t>() ? v["check_ms"].as<uint64_t>() : now;
-        const char* reason = reasonName(o.reason);
-        const bool ok =
-            std::strcmp(resultName(o.result), e["result"].as<const char*>()) == 0 &&
-            (e["reason"].isNull() ? reason == nullptr
-                                  : reason && std::strcmp(reason, e["reason"].as<const char*>()) == 0) &&
-            s.managed == e["managed"].as<bool>() &&
-            (e["controller"].isNull() ? !s.controller[0]
-                                      : std::strcmp(s.controller, e["controller"].as<const char*>()) == 0) &&
-            s.seq == e["seq"].as<uint32_t>() &&
-            permission(s, check).allowed == e["charging_allowed"].as<bool>();
+        bool ok = true;
+        if (v["steps"].is<JsonArrayConst>()) {
+            for (JsonObjectConst st : v["steps"].as<JsonArrayConst>()) ok = ok && step(s, st);
+        } else {
+            ok = step(s, v);
+        }
         if (!ok) {
-            std::fprintf(stderr, "vector failed: %s (%s %s)\n", v["name"].as<const char*>(),
-                         resultName(o.result), reason ? reason : "null");
+            std::fprintf(stderr, "vector failed: %s\n", v["name"].as<const char*>());
             ++failures;
         } else {
             std::printf("ok %s\n", v["name"].as<const char*>());
@@ -738,6 +1058,7 @@ int main(int argc, char** argv) {
     if (scenario.empty()) {
         parsing();
         acceptance();
+        retiredController();
         lease();
         decisions();
         observationV2();
@@ -753,5 +1074,6 @@ int main(int argc, char** argv) {
     if (scenario == "link-and-stale") return linkAndStale();
     if (scenario == "legacy-paths") return legacyPaths();
     if (scenario == "release") return releaseScenario();
+    if (scenario == "current-evidence") return currentEvidence();
     return 2;
 }

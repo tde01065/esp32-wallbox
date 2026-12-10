@@ -1,147 +1,253 @@
 {
   "contract": "energy-manager-ev desired state v2 (docs/desired-state-contract.md)",
   "notes": [
-    "Each vector: start from state_before (a controller in state_before was adopted by a deny, so its last accepted kind is deny), deliver message (the JSON object published on <base>/cmd/desired) at now_ms, then compare.",
-    "expect.result/reason are the <base>/response/desired result and reason (null = none).",
-    "expect.managed/controller/seq are the gateway state after the message; controller null = none.",
-    "expect.charging_allowed is the effective permission evaluated at check_ms (default now_ms).",
+    "Each vector: start from state_before, then deliver message (the JSON object published on <base>/cmd/desired) at now_ms and compare with expect; or, if steps is present, apply each step in order to the same state.",
+    "state_before: a controller present was adopted by a deny (last accepted kind deny); adoption is the gateway's current epoch (8 lowercase hex), as published in session_observation.",
+    "new_adoption (optional, per step): the epoch the gateway draws from its RNG if this step adopts a controller or completes a release; the published epoch never repeats the previous one.",
+    "event \"release_verified\" (instead of message): the gateway verified a pending release (fresh, locked, not started, not queued, no toggle outcome pending) and hands the charger back.",
+    "expect: only the keys present are checked. result/reason are the <base>/response/desired result and reason (null = none). managed/controller/seq/adoption are the gateway state after the step (controller null = none). charging_allowed and desired_reason are the effective permission at check_ms (default now_ms).",
+    "A deny always revokes the current permission, even when its result is ignored/rejected; result only describes adoption/sequence handling.",
     "The charger current ceiling is 32 A for all vectors."
   ],
   "vectors": [
     {
-      "name": "fresh_install_first_deny_adopts_controller",
-      "state_before": {"managed": false, "controller": null, "seq": 0},
+      "name": "fresh_install_deny_with_published_epoch_adopts",
+      "state_before": {"managed": false, "controller": null, "seq": 0, "adoption": "5eed0001"},
+      "now_ms": 1000,
+      "new_adoption": "5eed0002",
+      "message": {"v": 2, "controller": "a1b2c3d4e5f60718", "seq": 1, "adoption": "5eed0001", "managed": true, "charging_allowed": false},
+      "expect": {"result": "accepted", "reason": null, "managed": true, "controller": "a1b2c3d4e5f60718", "seq": 1, "adoption": "5eed0002", "charging_allowed": false, "desired_reason": "denied"}
+    },
+    {
+      "name": "unmanaged_deny_without_epoch_is_noop",
+      "state_before": {"managed": false, "controller": null, "seq": 0, "adoption": "5eed0001"},
       "now_ms": 1000,
       "message": {"v": 2, "controller": "a1b2c3d4e5f60718", "seq": 1, "managed": true, "charging_allowed": false},
-      "expect": {"result": "accepted", "reason": null, "managed": true, "controller": "a1b2c3d4e5f60718", "seq": 1, "charging_allowed": false}
+      "expect": {"result": "ignored", "reason": "adoption_mismatch", "managed": false, "controller": null, "seq": 0, "adoption": "5eed0001", "charging_allowed": false, "desired_reason": "unmanaged"}
+    },
+    {
+      "name": "unmanaged_deny_with_wrong_epoch_is_noop",
+      "state_before": {"managed": false, "controller": null, "seq": 0, "adoption": "5eed0001"},
+      "now_ms": 1000,
+      "message": {"v": 2, "controller": "a1b2c3d4e5f60718", "seq": 1, "adoption": "deadbeef", "managed": true, "charging_allowed": false},
+      "expect": {"result": "ignored", "reason": "adoption_mismatch", "managed": false, "controller": null, "seq": 0, "adoption": "5eed0001", "charging_allowed": false, "desired_reason": "unmanaged"}
     },
     {
       "name": "allow_after_own_deny",
-      "state_before": {"managed": true, "controller": "a1b2c3d4e5f60718", "seq": 1},
+      "state_before": {"managed": true, "controller": "a1b2c3d4e5f60718", "seq": 1, "adoption": "5eed0002"},
+      "now_ms": 1000,
+      "message": {"v": 2, "controller": "a1b2c3d4e5f60718", "seq": 2, "adoption": "5eed0002", "managed": true, "charging_allowed": true, "current_limit_a": 16, "lease_s": 60},
+      "expect": {"result": "accepted", "reason": null, "managed": true, "controller": "a1b2c3d4e5f60718", "seq": 2, "adoption": "5eed0002", "charging_allowed": true, "desired_reason": "allowed"}
+    },
+    {
+      "name": "allow_with_pre_adoption_epoch_rejected",
+      "state_before": {"managed": true, "controller": "a1b2c3d4e5f60718", "seq": 1, "adoption": "5eed0002"},
+      "now_ms": 1000,
+      "message": {"v": 2, "controller": "a1b2c3d4e5f60718", "seq": 2, "adoption": "5eed0001", "managed": true, "charging_allowed": true, "current_limit_a": 16, "lease_s": 60},
+      "expect": {"result": "rejected", "reason": "adoption_mismatch", "managed": true, "controller": "a1b2c3d4e5f60718", "seq": 1, "adoption": "5eed0002", "charging_allowed": false, "desired_reason": "denied"}
+    },
+    {
+      "name": "allow_without_epoch_rejected",
+      "state_before": {"managed": true, "controller": "a1b2c3d4e5f60718", "seq": 1, "adoption": "5eed0002"},
       "now_ms": 1000,
       "message": {"v": 2, "controller": "a1b2c3d4e5f60718", "seq": 2, "managed": true, "charging_allowed": true, "current_limit_a": 16, "lease_s": 60},
-      "expect": {"result": "accepted", "reason": null, "managed": true, "controller": "a1b2c3d4e5f60718", "seq": 2, "charging_allowed": true}
+      "expect": {"result": "rejected", "reason": "adoption_mismatch", "managed": true, "controller": "a1b2c3d4e5f60718", "seq": 1, "adoption": "5eed0002", "charging_allowed": false, "desired_reason": "denied"}
     },
     {
       "name": "allow_after_boot_without_controller_rejected",
-      "state_before": {"managed": true, "controller": null, "seq": 0},
+      "state_before": {"managed": true, "controller": null, "seq": 0, "adoption": "5eed0001"},
       "now_ms": 1000,
-      "message": {"v": 2, "controller": "a1b2c3d4e5f60718", "seq": 7, "managed": true, "charging_allowed": true, "current_limit_a": 16, "lease_s": 60},
-      "expect": {"result": "rejected", "reason": "controller_mismatch", "managed": true, "controller": null, "seq": 0, "charging_allowed": false}
+      "message": {"v": 2, "controller": "a1b2c3d4e5f60718", "seq": 7, "adoption": "5eed0001", "managed": true, "charging_allowed": true, "current_limit_a": 16, "lease_s": 60},
+      "expect": {"result": "rejected", "reason": "controller_mismatch", "managed": true, "controller": null, "seq": 0, "adoption": "5eed0001", "charging_allowed": false, "desired_reason": "no_controller"}
+    },
+    {
+      "name": "boot_takeover_deny_then_allow_with_new_epoch",
+      "state_before": {"managed": true, "controller": null, "seq": 0, "adoption": "5eed0001"},
+      "steps": [
+        {"now_ms": 1000, "new_adoption": "5eed0002", "message": {"v": 2, "controller": "a1b2c3d4e5f60718", "seq": 1, "adoption": "5eed0001", "managed": true, "charging_allowed": false}, "expect": {"result": "accepted", "reason": null, "managed": true, "controller": "a1b2c3d4e5f60718", "seq": 1, "adoption": "5eed0002", "charging_allowed": false}},
+        {"now_ms": 1000, "message": {"v": 2, "controller": "a1b2c3d4e5f60718", "seq": 2, "adoption": "5eed0002", "managed": true, "charging_allowed": true, "current_limit_a": 16, "lease_s": 60}, "expect": {"result": "accepted", "reason": null, "managed": true, "controller": "a1b2c3d4e5f60718", "seq": 2, "adoption": "5eed0002", "charging_allowed": true}}
+      ]
+    },
+    {
+      "name": "reboot_replay_of_old_pair_rejected",
+      "state_before": {"managed": true, "controller": null, "seq": 0, "adoption": "5eed0003"},
+      "steps": [
+        {"now_ms": 1000, "new_adoption": "5eed0004", "message": {"v": 2, "controller": "a1b2c3d4e5f60718", "seq": 5, "adoption": "5eed0002", "managed": true, "charging_allowed": false}, "expect": {"result": "ignored", "reason": "adoption_mismatch", "managed": true, "controller": null, "seq": 0, "adoption": "5eed0003", "charging_allowed": false, "desired_reason": "no_controller"}},
+        {"now_ms": 1000, "message": {"v": 2, "controller": "a1b2c3d4e5f60718", "seq": 6, "adoption": "5eed0002", "managed": true, "charging_allowed": true, "current_limit_a": 16, "lease_s": 60}, "expect": {"result": "rejected", "reason": "controller_mismatch", "managed": true, "controller": null, "seq": 0, "adoption": "5eed0003", "charging_allowed": false, "desired_reason": "no_controller"}}
+      ]
     },
     {
       "name": "duplicate_deny_ignored",
-      "state_before": {"managed": true, "controller": "a1b2c3d4e5f60718", "seq": 5},
+      "state_before": {"managed": true, "controller": "a1b2c3d4e5f60718", "seq": 5, "adoption": "5eed0002"},
       "now_ms": 1000,
-      "message": {"v": 2, "controller": "a1b2c3d4e5f60718", "seq": 5, "managed": true, "charging_allowed": false},
-      "expect": {"result": "ignored", "reason": "stale", "managed": true, "controller": "a1b2c3d4e5f60718", "seq": 5, "charging_allowed": false}
+      "message": {"v": 2, "controller": "a1b2c3d4e5f60718", "seq": 5, "adoption": "5eed0002", "managed": true, "charging_allowed": false},
+      "expect": {"result": "ignored", "reason": "stale", "managed": true, "controller": "a1b2c3d4e5f60718", "seq": 5, "adoption": "5eed0002", "charging_allowed": false}
+    },
+    {
+      "name": "stale_deny_still_revokes_allow",
+      "state_before": {"managed": true, "controller": "a1b2c3d4e5f60718", "seq": 1, "adoption": "5eed0002"},
+      "steps": [
+        {"now_ms": 1000, "message": {"v": 2, "controller": "a1b2c3d4e5f60718", "seq": 3, "adoption": "5eed0002", "managed": true, "charging_allowed": true, "current_limit_a": 16, "lease_s": 60}, "expect": {"result": "accepted", "reason": null, "managed": true, "controller": "a1b2c3d4e5f60718", "seq": 3, "adoption": "5eed0002", "charging_allowed": true}},
+        {"now_ms": 1000, "message": {"v": 2, "controller": "a1b2c3d4e5f60718", "seq": 2, "adoption": "5eed0002", "managed": true, "charging_allowed": false}, "expect": {"result": "ignored", "reason": "stale", "managed": true, "controller": "a1b2c3d4e5f60718", "seq": 3, "adoption": "5eed0002", "charging_allowed": false, "desired_reason": "denied"}}
+      ]
     },
     {
       "name": "stale_allow_ignored",
-      "state_before": {"managed": true, "controller": "a1b2c3d4e5f60718", "seq": 5},
+      "state_before": {"managed": true, "controller": "a1b2c3d4e5f60718", "seq": 1, "adoption": "5eed0002"},
+      "steps": [
+        {"now_ms": 1000, "message": {"v": 2, "controller": "a1b2c3d4e5f60718", "seq": 3, "adoption": "5eed0002", "managed": true, "charging_allowed": true, "current_limit_a": 16, "lease_s": 60}, "expect": {"result": "accepted", "reason": null, "managed": true, "controller": "a1b2c3d4e5f60718", "seq": 3, "adoption": "5eed0002", "charging_allowed": true}},
+        {"now_ms": 1000, "message": {"v": 2, "controller": "a1b2c3d4e5f60718", "seq": 4, "adoption": "5eed0002", "managed": true, "charging_allowed": false}, "expect": {"result": "accepted", "reason": null, "managed": true, "controller": "a1b2c3d4e5f60718", "seq": 4, "adoption": "5eed0002", "charging_allowed": false}},
+        {"now_ms": 1000, "message": {"v": 2, "controller": "a1b2c3d4e5f60718", "seq": 3, "adoption": "5eed0002", "managed": true, "charging_allowed": true, "current_limit_a": 16, "lease_s": 60}, "expect": {"result": "ignored", "reason": "stale", "managed": true, "controller": "a1b2c3d4e5f60718", "seq": 4, "adoption": "5eed0002", "charging_allowed": false}}
+      ]
+    },
+    {
+      "name": "retired_controller_cannot_restore_permission",
+      "state_before": {"managed": false, "controller": null, "seq": 0, "adoption": "5eed0001"},
+      "steps": [
+        {"now_ms": 1000, "new_adoption": "5eed0002", "message": {"v": 2, "controller": "a1b2c3d4e5f60718", "seq": 1, "adoption": "5eed0001", "managed": true, "charging_allowed": false}, "expect": {"result": "accepted", "reason": null, "managed": true, "controller": "a1b2c3d4e5f60718", "seq": 1, "adoption": "5eed0002", "charging_allowed": false}},
+        {"now_ms": 1000, "message": {"v": 2, "controller": "a1b2c3d4e5f60718", "seq": 2, "adoption": "5eed0002", "managed": true, "charging_allowed": true, "current_limit_a": 16, "lease_s": 60}, "expect": {"result": "accepted", "reason": null, "managed": true, "controller": "a1b2c3d4e5f60718", "seq": 2, "adoption": "5eed0002", "charging_allowed": true}},
+        {"now_ms": 1000, "new_adoption": "5eed0003", "message": {"v": 2, "controller": "0000000000000001", "seq": 1, "adoption": "5eed0002", "managed": true, "charging_allowed": false}, "expect": {"result": "accepted", "reason": null, "managed": true, "controller": "0000000000000001", "seq": 1, "adoption": "5eed0003", "charging_allowed": false}},
+        {"now_ms": 1000, "new_adoption": "5eed0004", "message": {"v": 2, "controller": "a1b2c3d4e5f60718", "seq": 1, "adoption": "5eed0001", "managed": true, "charging_allowed": false}, "expect": {"result": "ignored", "reason": "adoption_mismatch", "managed": true, "controller": "0000000000000001", "seq": 1, "adoption": "5eed0003", "charging_allowed": false}},
+        {"now_ms": 1000, "message": {"v": 2, "controller": "a1b2c3d4e5f60718", "seq": 2, "adoption": "5eed0002", "managed": true, "charging_allowed": true, "current_limit_a": 16, "lease_s": 60}, "expect": {"result": "rejected", "reason": "controller_mismatch", "managed": true, "controller": "0000000000000001", "seq": 1, "adoption": "5eed0003", "charging_allowed": false}}
+      ]
+    },
+    {
+      "name": "foreign_deny_with_wrong_epoch_revokes_without_adopting",
+      "state_before": {"managed": true, "controller": "a1b2c3d4e5f60718", "seq": 1, "adoption": "5eed0002"},
+      "steps": [
+        {"now_ms": 1000, "message": {"v": 2, "controller": "a1b2c3d4e5f60718", "seq": 2, "adoption": "5eed0002", "managed": true, "charging_allowed": true, "current_limit_a": 16, "lease_s": 60}, "expect": {"result": "accepted", "reason": null, "managed": true, "controller": "a1b2c3d4e5f60718", "seq": 2, "adoption": "5eed0002", "charging_allowed": true}},
+        {"now_ms": 1000, "new_adoption": "5eed0003", "message": {"v": 2, "controller": "0000000000000001", "seq": 9, "adoption": "deadbeef", "managed": true, "charging_allowed": false}, "expect": {"result": "ignored", "reason": "adoption_mismatch", "managed": true, "controller": "a1b2c3d4e5f60718", "seq": 2, "adoption": "5eed0002", "charging_allowed": false, "desired_reason": "denied"}}
+      ]
+    },
+    {
+      "name": "foreign_allow_rejected",
+      "state_before": {"managed": true, "controller": "a1b2c3d4e5f60718", "seq": 1, "adoption": "5eed0002"},
       "now_ms": 1000,
-      "message": {"v": 2, "controller": "a1b2c3d4e5f60718", "seq": 4, "managed": true, "charging_allowed": true, "current_limit_a": 16, "lease_s": 60},
-      "expect": {"result": "ignored", "reason": "stale", "managed": true, "controller": "a1b2c3d4e5f60718", "seq": 5, "charging_allowed": false}
+      "message": {"v": 2, "controller": "0000000000000001", "seq": 99, "adoption": "5eed0002", "managed": true, "charging_allowed": true, "current_limit_a": 16, "lease_s": 60},
+      "expect": {"result": "rejected", "reason": "controller_mismatch", "managed": true, "controller": "a1b2c3d4e5f60718", "seq": 1, "adoption": "5eed0002", "charging_allowed": false}
     },
     {
-      "name": "delayed_deny_from_previous_controller_adopted",
-      "state_before": {"managed": true, "controller": "a1b2c3d4e5f60718", "seq": 40},
+      "name": "foreign_deny_with_current_epoch_adopts",
+      "state_before": {"managed": true, "controller": "a1b2c3d4e5f60718", "seq": 7, "adoption": "5eed0002"},
       "now_ms": 1000,
-      "message": {"v": 2, "controller": "0000000000000001", "seq": 3, "managed": true, "charging_allowed": false},
-      "expect": {"result": "accepted", "reason": null, "managed": true, "controller": "0000000000000001", "seq": 3, "charging_allowed": false}
+      "new_adoption": "5eed0003",
+      "message": {"v": 2, "controller": "0000000000000001", "seq": 1, "adoption": "5eed0002", "managed": true, "charging_allowed": false},
+      "expect": {"result": "accepted", "reason": null, "managed": true, "controller": "0000000000000001", "seq": 1, "adoption": "5eed0003", "charging_allowed": false, "desired_reason": "denied"}
     },
     {
-      "name": "allow_from_foreign_controller_rejected",
-      "state_before": {"managed": true, "controller": "0000000000000001", "seq": 3},
+      "name": "release_is_pending_until_verified",
+      "state_before": {"managed": true, "controller": "a1b2c3d4e5f60718", "seq": 1, "adoption": "5eed0002"},
       "now_ms": 1000,
-      "message": {"v": 2, "controller": "a1b2c3d4e5f60718", "seq": 41, "managed": true, "charging_allowed": true, "current_limit_a": 16, "lease_s": 60},
-      "expect": {"result": "rejected", "reason": "controller_mismatch", "managed": true, "controller": "0000000000000001", "seq": 3, "charging_allowed": false}
+      "message": {"v": 2, "controller": "a1b2c3d4e5f60718", "seq": 2, "adoption": "5eed0002", "managed": false},
+      "expect": {"result": "accepted", "reason": null, "managed": true, "controller": "a1b2c3d4e5f60718", "seq": 2, "adoption": "5eed0002", "charging_allowed": false, "desired_reason": "releasing"}
     },
     {
-      "name": "release_from_foreign_controller_rejected",
-      "state_before": {"managed": true, "controller": "0000000000000001", "seq": 3},
+      "name": "old_allow_cannot_undo_pending_release",
+      "state_before": {"managed": true, "controller": "a1b2c3d4e5f60718", "seq": 1, "adoption": "5eed0002"},
+      "steps": [
+        {"now_ms": 1000, "message": {"v": 2, "controller": "a1b2c3d4e5f60718", "seq": 2, "adoption": "5eed0002", "managed": true, "charging_allowed": true, "current_limit_a": 16, "lease_s": 60}, "expect": {"result": "accepted", "reason": null, "managed": true, "controller": "a1b2c3d4e5f60718", "seq": 2, "adoption": "5eed0002", "charging_allowed": true}},
+        {"now_ms": 1000, "message": {"v": 2, "controller": "a1b2c3d4e5f60718", "seq": 3, "adoption": "5eed0002", "managed": false}, "expect": {"result": "accepted", "reason": null, "managed": true, "controller": "a1b2c3d4e5f60718", "seq": 3, "adoption": "5eed0002", "charging_allowed": false, "desired_reason": "releasing"}},
+        {"now_ms": 1000, "message": {"v": 2, "controller": "a1b2c3d4e5f60718", "seq": 2, "adoption": "5eed0002", "managed": true, "charging_allowed": true, "current_limit_a": 16, "lease_s": 60}, "expect": {"result": "ignored", "reason": "stale", "managed": true, "controller": "a1b2c3d4e5f60718", "seq": 3, "adoption": "5eed0002", "charging_allowed": false, "desired_reason": "releasing"}}
+      ]
+    },
+    {
+      "name": "current_deny_cancels_pending_release",
+      "state_before": {"managed": true, "controller": "a1b2c3d4e5f60718", "seq": 1, "adoption": "5eed0002"},
+      "steps": [
+        {"now_ms": 1000, "message": {"v": 2, "controller": "a1b2c3d4e5f60718", "seq": 2, "adoption": "5eed0002", "managed": false}, "expect": {"result": "accepted", "reason": null, "managed": true, "controller": "a1b2c3d4e5f60718", "seq": 2, "adoption": "5eed0002", "charging_allowed": false, "desired_reason": "releasing"}},
+        {"now_ms": 1000, "message": {"v": 2, "controller": "a1b2c3d4e5f60718", "seq": 3, "adoption": "5eed0002", "managed": true, "charging_allowed": false}, "expect": {"result": "accepted", "reason": null, "managed": true, "controller": "a1b2c3d4e5f60718", "seq": 3, "adoption": "5eed0002", "charging_allowed": false, "desired_reason": "denied"}}
+      ]
+    },
+    {
+      "name": "verified_release_then_replays_rejected",
+      "state_before": {"managed": true, "controller": "a1b2c3d4e5f60718", "seq": 1, "adoption": "5eed0002"},
+      "steps": [
+        {"now_ms": 1000, "message": {"v": 2, "controller": "a1b2c3d4e5f60718", "seq": 2, "adoption": "5eed0002", "managed": true, "charging_allowed": true, "current_limit_a": 16, "lease_s": 60}, "expect": {"result": "accepted", "reason": null, "managed": true, "controller": "a1b2c3d4e5f60718", "seq": 2, "adoption": "5eed0002", "charging_allowed": true}},
+        {"now_ms": 1000, "message": {"v": 2, "controller": "a1b2c3d4e5f60718", "seq": 3, "adoption": "5eed0002", "managed": false}, "expect": {"result": "accepted", "reason": null, "managed": true, "controller": "a1b2c3d4e5f60718", "seq": 3, "adoption": "5eed0002", "charging_allowed": false, "desired_reason": "releasing"}},
+        {"now_ms": 1000, "new_adoption": "5eed0003", "event": "release_verified", "expect": {"result": "accepted", "reason": null, "managed": false, "controller": null, "seq": 0, "adoption": "5eed0003", "charging_allowed": false, "desired_reason": "released"}},
+        {"now_ms": 1000, "message": {"v": 2, "controller": "a1b2c3d4e5f60718", "seq": 4, "adoption": "5eed0002", "managed": true, "charging_allowed": true, "current_limit_a": 16, "lease_s": 60}, "expect": {"result": "rejected", "reason": "controller_mismatch", "managed": false, "controller": null, "seq": 0, "adoption": "5eed0003", "charging_allowed": false, "desired_reason": "released"}},
+        {"now_ms": 1000, "message": {"v": 2, "controller": "a1b2c3d4e5f60718", "seq": 4, "adoption": "5eed0002", "managed": false}, "expect": {"result": "rejected", "reason": "controller_mismatch", "managed": false, "controller": null, "seq": 0, "adoption": "5eed0003", "charging_allowed": false, "desired_reason": "released"}},
+        {"now_ms": 1000, "message": {"v": 2, "controller": "a1b2c3d4e5f60718", "seq": 4, "adoption": "5eed0002", "managed": true, "charging_allowed": false}, "expect": {"result": "ignored", "reason": "adoption_mismatch", "managed": false, "controller": null, "seq": 0, "adoption": "5eed0003", "charging_allowed": false, "desired_reason": "released"}}
+      ]
+    },
+    {
+      "name": "lease_expires_at_lease_s",
+      "state_before": {"managed": true, "controller": "a1b2c3d4e5f60718", "seq": 1, "adoption": "5eed0002"},
+      "now_ms": 4294963295,
+      "message": {"v": 2, "controller": "a1b2c3d4e5f60718", "seq": 2, "adoption": "5eed0002", "managed": true, "charging_allowed": true, "current_limit_a": 10, "lease_s": 10},
+      "check_ms": 4294973295,
+      "expect": {"result": "accepted", "reason": null, "managed": true, "controller": "a1b2c3d4e5f60718", "seq": 2, "adoption": "5eed0002", "charging_allowed": false, "desired_reason": "lease_expired"}
+    },
+    {
+      "name": "lease_valid_one_ms_before_expiry",
+      "state_before": {"managed": true, "controller": "a1b2c3d4e5f60718", "seq": 1, "adoption": "5eed0002"},
+      "now_ms": 4294963295,
+      "message": {"v": 2, "controller": "a1b2c3d4e5f60718", "seq": 2, "adoption": "5eed0002", "managed": true, "charging_allowed": true, "current_limit_a": 10, "lease_s": 10},
+      "check_ms": 4294973294,
+      "expect": {"result": "accepted", "reason": null, "managed": true, "controller": "a1b2c3d4e5f60718", "seq": 2, "adoption": "5eed0002", "charging_allowed": true, "desired_reason": "allowed"}
+    },
+    {
+      "name": "invalid_wrong_version",
+      "state_before": {"managed": true, "controller": "a1b2c3d4e5f60718", "seq": 1, "adoption": "5eed0002"},
       "now_ms": 1000,
-      "message": {"v": 2, "controller": "a1b2c3d4e5f60718", "seq": 42, "managed": false},
-      "expect": {"result": "rejected", "reason": "controller_mismatch", "managed": true, "controller": "0000000000000001", "seq": 3, "charging_allowed": false}
+      "message": {"v": 1, "controller": "a1b2c3d4e5f60718", "seq": 2, "adoption": "5eed0002", "managed": true, "charging_allowed": false},
+      "expect": {"result": "rejected", "reason": "invalid", "managed": true, "controller": "a1b2c3d4e5f60718", "seq": 1, "adoption": "5eed0002", "charging_allowed": false}
     },
     {
-      "name": "release_by_own_controller",
-      "state_before": {"managed": true, "controller": "a1b2c3d4e5f60718", "seq": 9},
+      "name": "invalid_current_above_ceiling",
+      "state_before": {"managed": true, "controller": "a1b2c3d4e5f60718", "seq": 1, "adoption": "5eed0002"},
       "now_ms": 1000,
-      "message": {"v": 2, "controller": "a1b2c3d4e5f60718", "seq": 10, "managed": false},
-      "expect": {"result": "accepted", "reason": null, "managed": false, "controller": "a1b2c3d4e5f60718", "seq": 10, "charging_allowed": false}
+      "message": {"v": 2, "controller": "a1b2c3d4e5f60718", "seq": 2, "adoption": "5eed0002", "managed": true, "charging_allowed": true, "current_limit_a": 33, "lease_s": 60},
+      "expect": {"result": "rejected", "reason": "invalid", "managed": true, "controller": "a1b2c3d4e5f60718", "seq": 1, "adoption": "5eed0002", "charging_allowed": false}
     },
     {
-      "name": "deny_after_release_re_manages",
-      "state_before": {"managed": false, "controller": "a1b2c3d4e5f60718", "seq": 10},
+      "name": "invalid_allow_without_lease",
+      "state_before": {"managed": true, "controller": "a1b2c3d4e5f60718", "seq": 1, "adoption": "5eed0002"},
       "now_ms": 1000,
-      "message": {"v": 2, "controller": "a1b2c3d4e5f60718", "seq": 11, "managed": true, "charging_allowed": false},
-      "expect": {"result": "accepted", "reason": null, "managed": true, "controller": "a1b2c3d4e5f60718", "seq": 11, "charging_allowed": false}
+      "message": {"v": 2, "controller": "a1b2c3d4e5f60718", "seq": 2, "adoption": "5eed0002", "managed": true, "charging_allowed": true, "current_limit_a": 16},
+      "expect": {"result": "rejected", "reason": "invalid", "managed": true, "controller": "a1b2c3d4e5f60718", "seq": 1, "adoption": "5eed0002", "charging_allowed": false}
     },
     {
-      "name": "lease_still_valid_just_before_expiry",
-      "state_before": {"managed": true, "controller": "a1b2c3d4e5f60718", "seq": 1},
-      "now_ms": 4294962296,
-      "check_ms": 4294972295,
-      "message": {"v": 2, "controller": "a1b2c3d4e5f60718", "seq": 2, "managed": true, "charging_allowed": true, "current_limit_a": 6, "lease_s": 10},
-      "expect": {"result": "accepted", "reason": null, "managed": true, "controller": "a1b2c3d4e5f60718", "seq": 2, "charging_allowed": true}
-    },
-    {
-      "name": "lease_expired_denies",
-      "state_before": {"managed": true, "controller": "a1b2c3d4e5f60718", "seq": 1},
-      "now_ms": 4294962296,
-      "check_ms": 4294972296,
-      "message": {"v": 2, "controller": "a1b2c3d4e5f60718", "seq": 2, "managed": true, "charging_allowed": true, "current_limit_a": 6, "lease_s": 10},
-      "expect": {"result": "accepted", "reason": null, "managed": true, "controller": "a1b2c3d4e5f60718", "seq": 2, "charging_allowed": false}
-    },
-    {
-      "name": "wrong_version_rejected_invalid",
-      "state_before": {"managed": true, "controller": "a1b2c3d4e5f60718", "seq": 1},
+      "name": "invalid_lease_above_120",
+      "state_before": {"managed": true, "controller": "a1b2c3d4e5f60718", "seq": 1, "adoption": "5eed0002"},
       "now_ms": 1000,
-      "message": {"v": 1, "controller": "a1b2c3d4e5f60718", "seq": 2, "managed": true, "charging_allowed": false},
-      "expect": {"result": "rejected", "reason": "invalid", "managed": true, "controller": "a1b2c3d4e5f60718", "seq": 1, "charging_allowed": false}
+      "message": {"v": 2, "controller": "a1b2c3d4e5f60718", "seq": 2, "adoption": "5eed0002", "managed": true, "charging_allowed": true, "current_limit_a": 16, "lease_s": 121},
+      "expect": {"result": "rejected", "reason": "invalid", "managed": true, "controller": "a1b2c3d4e5f60718", "seq": 1, "adoption": "5eed0002", "charging_allowed": false}
     },
     {
-      "name": "current_above_32_rejected_invalid",
-      "state_before": {"managed": true, "controller": "a1b2c3d4e5f60718", "seq": 1},
+      "name": "invalid_uppercase_controller",
+      "state_before": {"managed": true, "controller": "a1b2c3d4e5f60718", "seq": 1, "adoption": "5eed0002"},
       "now_ms": 1000,
-      "message": {"v": 2, "controller": "a1b2c3d4e5f60718", "seq": 2, "managed": true, "charging_allowed": true, "current_limit_a": 33, "lease_s": 60},
-      "expect": {"result": "rejected", "reason": "invalid", "managed": true, "controller": "a1b2c3d4e5f60718", "seq": 1, "charging_allowed": false}
+      "message": {"v": 2, "controller": "A1B2C3D4E5F60718", "seq": 2, "adoption": "5eed0002", "managed": true, "charging_allowed": false},
+      "expect": {"result": "rejected", "reason": "invalid", "managed": true, "controller": "a1b2c3d4e5f60718", "seq": 1, "adoption": "5eed0002", "charging_allowed": false}
     },
     {
-      "name": "allow_without_lease_rejected_invalid",
-      "state_before": {"managed": true, "controller": "a1b2c3d4e5f60718", "seq": 1},
+      "name": "invalid_seq_zero",
+      "state_before": {"managed": true, "controller": "a1b2c3d4e5f60718", "seq": 1, "adoption": "5eed0002"},
       "now_ms": 1000,
-      "message": {"v": 2, "controller": "a1b2c3d4e5f60718", "seq": 2, "managed": true, "charging_allowed": true, "current_limit_a": 16},
-      "expect": {"result": "rejected", "reason": "invalid", "managed": true, "controller": "a1b2c3d4e5f60718", "seq": 1, "charging_allowed": false}
+      "message": {"v": 2, "controller": "a1b2c3d4e5f60718", "seq": 0, "adoption": "5eed0002", "managed": true, "charging_allowed": false},
+      "expect": {"result": "rejected", "reason": "invalid", "managed": true, "controller": "a1b2c3d4e5f60718", "seq": 1, "adoption": "5eed0002", "charging_allowed": false}
     },
     {
-      "name": "lease_above_120_rejected_invalid",
-      "state_before": {"managed": true, "controller": "a1b2c3d4e5f60718", "seq": 1},
+      "name": "invalid_uppercase_adoption",
+      "state_before": {"managed": true, "controller": "a1b2c3d4e5f60718", "seq": 1, "adoption": "5eed0002"},
       "now_ms": 1000,
-      "message": {"v": 2, "controller": "a1b2c3d4e5f60718", "seq": 2, "managed": true, "charging_allowed": true, "current_limit_a": 16, "lease_s": 121},
-      "expect": {"result": "rejected", "reason": "invalid", "managed": true, "controller": "a1b2c3d4e5f60718", "seq": 1, "charging_allowed": false}
+      "message": {"v": 2, "controller": "a1b2c3d4e5f60718", "seq": 2, "adoption": "5EED000A", "managed": true, "charging_allowed": false},
+      "expect": {"result": "rejected", "reason": "invalid", "managed": true, "controller": "a1b2c3d4e5f60718", "seq": 1, "adoption": "5eed0002", "charging_allowed": false}
     },
     {
-      "name": "uppercase_controller_rejected_invalid",
-      "state_before": {"managed": false, "controller": null, "seq": 0},
+      "name": "invalid_short_adoption",
+      "state_before": {"managed": true, "controller": "a1b2c3d4e5f60718", "seq": 1, "adoption": "5eed0002"},
       "now_ms": 1000,
-      "message": {"v": 2, "controller": "A1B2C3D4E5F60718", "seq": 1, "managed": true, "charging_allowed": false},
-      "expect": {"result": "rejected", "reason": "invalid", "managed": false, "controller": null, "seq": 0, "charging_allowed": false}
-    },
-    {
-      "name": "seq_zero_rejected_invalid",
-      "state_before": {"managed": false, "controller": null, "seq": 0},
-      "now_ms": 1000,
-      "message": {"v": 2, "controller": "a1b2c3d4e5f60718", "seq": 0, "managed": true, "charging_allowed": false},
-      "expect": {"result": "rejected", "reason": "invalid", "managed": false, "controller": null, "seq": 0, "charging_allowed": false}
+      "message": {"v": 2, "controller": "a1b2c3d4e5f60718", "seq": 2, "adoption": "5eed002", "managed": true, "charging_allowed": false},
+      "expect": {"result": "rejected", "reason": "invalid", "managed": true, "controller": "a1b2c3d4e5f60718", "seq": 1, "adoption": "5eed0002", "charging_allowed": false}
     },
     {
       "name": "unknown_keys_ignored",
-      "state_before": {"managed": true, "controller": "a1b2c3d4e5f60718", "seq": 1},
+      "state_before": {"managed": true, "controller": "a1b2c3d4e5f60718", "seq": 1, "adoption": "5eed0002"},
       "now_ms": 1000,
-      "message": {"v": 2, "controller": "a1b2c3d4e5f60718", "seq": 2, "managed": true, "charging_allowed": true, "current_limit_a": 6, "lease_s": 10, "reason": "solar_surplus"},
-      "expect": {"result": "accepted", "reason": null, "managed": true, "controller": "a1b2c3d4e5f60718", "seq": 2, "charging_allowed": true}
+      "message": {"v": 2, "controller": "a1b2c3d4e5f60718", "seq": 2, "adoption": "5eed0002", "managed": true, "charging_allowed": false, "extra": [1]},
+      "expect": {"result": "accepted", "reason": null, "managed": true, "controller": "a1b2c3d4e5f60718", "seq": 2, "adoption": "5eed0002", "charging_allowed": false}
     }
   ]
 }

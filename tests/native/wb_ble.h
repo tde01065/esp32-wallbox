@@ -30,6 +30,11 @@ extern uint64_t nativeNow;
 inline uint32_t millis() { return static_cast<uint32_t>(nativeNow); }
 inline void vTaskDelay(uint32_t ms) { nativeNow += ms; }
 inline void delay(uint32_t ms) { nativeNow += ms; }
+// Deterministic stand-in for the hardware RNG (adoption epochs).
+inline uint32_t esp_random() {
+    static uint32_t next = 0xa0000000u;
+    return ++next;
+}
 
 class WallboxBLE;
 int xQueueSend(WallboxBLE* queue, const void* req, uint32_t);
@@ -54,7 +59,7 @@ public:
                            TaskHandle_t waiter = nullptr, uint32_t timeout = 0);
     bool startStopRedundant(bool wantStart) { return wantStart && charging; }
     void setDesiredManaged(bool managed);
-    wb_desired::Outcome applyDesired(const wb_desired::Message& msg, bool& managed);
+    wb_desired::Outcome applyDesired(const wb_desired::Message& msg);
     bool chargeManaged();
     static bool isChargeMethod(const char* met);
     static const char* managedReply() {
@@ -73,6 +78,7 @@ public:
     bool _chargeTransportConnected() const { return connected; }
     enum class ChargeOrigin : uint8_t { Legacy, ExecutorPositive, ExecutorNegative };
     ChargeOrigin _chargeOrigin = ChargeOrigin::Legacy;
+    int _positiveCurrentA = 0;
     bool _commitChargeDispatch(const char* met, const char* par, bool transportConnected);
     struct PolledStatus {
         String status;
@@ -178,6 +184,7 @@ public:
             assert(false);
         }
         wire.emplace_back(met, par);
+        nativeNow += 1;   // a BLE exchange takes time: replies are later than the request
         if (next.during) next.during();
         return next.reply;
     }

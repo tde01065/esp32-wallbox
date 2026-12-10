@@ -37,7 +37,7 @@ proves freshness.
  "configured_current_a":10,"charger_l1_a":0,"charger_l2_a":0,"charger_l3_a":0,
  "power_boost_state":"enabled","power_boost_limit_a":16,
  "power_boost_uptime_ms":4410233,"managed":true,
- "controller":"3f9a0c1d2e4b5a69","desired_seq":42,"charging_allowed":true,
+ "controller":"3f9a0c1d2e4b5a69","adoption":"5d0e9b12","desired_seq":42,"charging_allowed":true,
  "current_limit_a":10,"lease_remaining_ms":51230,"desired_reason":"allowed",
  "execution":"start_unconfirmed","last_action":"start",
  "last_action_result":"acknowledged","last_action_uptime_ms":5228102}
@@ -125,12 +125,13 @@ delay between the event and delivery, which the gateway cannot bound.
 |---|---|
 | `managed` | bool (persisted) |
 | `controller` | current controller id, or null |
+| `adoption` | gateway adoption epoch, 8 lowercase hex, always present; new at boot, on adoption and on a completed release. Messages must carry it |
 | `desired_seq` | last accepted seq (0 when none) |
 | `charging_allowed` | effective permission (managed, allow, lease valid) |
 | `current_limit_a` | desired limit, null when not allowed |
 | `lease_remaining_ms` | null when not allowed |
-| `desired_reason` | `unmanaged`, `allowed`, `denied`, `lease_expired`, `no_controller` |
-| `execution` | `idle`, `applying`, `start_unconfirmed`, `stop_unconfirmed`, `cannot_stop_queued`, `ble_disconnected`, `status_stale`, `unmanaged` |
+| `desired_reason` | `unmanaged`, `released`, `releasing` (release pending verification), `allowed`, `denied`, `lease_expired`, `no_controller` |
+| `execution` | `idle`, `applying`, `current_unconfirmed` (no configured-current readback equal to the limit yet), `start_unconfirmed`, `stop_unconfirmed`, `cannot_stop_queued`, `ble_disconnected`, `status_stale`, `unmanaged` |
 | `last_action` | `stop`, `start`, `resume`, `lock`, `unlock`, `current` or null |
 | `last_action_result` | `acknowledged`, `unacknowledged` (written, outcome unknown), `not_sent` (nothing transmitted) or null |
 | `last_action_uptime_ms` | when that action finished, or null |
@@ -159,7 +160,8 @@ Not guaranteed; the consumer must handle these:
   `boot_id` as unknown.
 - **Gateway restart.** Execution memory is RAM only; a START written before a
   reboot may still take effect. A managed gateway boots denied (controller
-  none) and stops/locks until HA's deny/allow.
+  none, new `adoption`) and stops/locks until HA's deny/allow; messages with the
+  previous epoch are rejected.
 - **Delayed delivery**, **missed transitions** (a replug between polls) and
   **silence** (a stalled gateway announces nothing; apply a receive-time limit).
 
